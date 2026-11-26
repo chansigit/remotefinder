@@ -137,6 +137,8 @@ public final class SFTPClient {
         process.standardInput = input; process.standardOutput = output; process.standardError = errors
         errors.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let chunk = handle.availableData
+            // EOF remains readable; remove the handler so a retained closed session cannot spin.
+            guard !chunk.isEmpty else { handle.readabilityHandler = nil; return }
             guard let self = self else { return }
             self.lock.lock()
             self.diagnostics.append(chunk)

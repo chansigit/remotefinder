@@ -4,6 +4,8 @@ cd "$(dirname "$0")/.."
 mkdir -p .build
 swiftc Sources/RemoteFinderCore/*.swift Tests/main.swift -o .build/core-tests
 .build/core-tests
+swiftc -O Sources/RemoteFinderCore/*.swift Tests/Idle/main.swift -o .build/idle-tests
+.build/idle-tests
 swiftc Sources/RemoteFinderCore/RemotePath.swift Sources/RemoteFinder/RemotePathBar.swift Tests/PathBar/main.swift -o .build/pathbar-tests
 .build/pathbar-tests
 

@@ -18,7 +18,8 @@ lipo -create "$app/Contents/MacOS/RemoteFinder" "$stage/other" -output "$stage/u
 mv "$stage/universal" "$app/Contents/MacOS/RemoteFinder"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
-lipo "$app/Contents/MacOS/RemoteFinder" -verify_arch arm64 x86_64
+lipo "$app/Contents/MacOS/RemoteFinder" -verify_arch arm64
+lipo "$app/Contents/MacOS/RemoteFinder" -verify_arch x86_64
 test -x "$app/Contents/Resources/askpass"
 
 cp docs/INSTALL.md "$stage/image/安装与权限说明.txt"

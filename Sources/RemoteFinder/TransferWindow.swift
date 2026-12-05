@@ -13,6 +13,7 @@ final class TransferWindow: NSWindowController, NSTableViewDataSource, NSTableVi
     var action: ((UUID, String) -> Void)?
     init() {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 400), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.tabbingMode = .disallowed
         window.title = "传输与正在编辑"; window.minSize = NSSize(width: 760, height: 300)
         super.init(window: window)
         let scroll = NSScrollView(); scroll.hasVerticalScroller = true; scroll.documentView = table
@@ -40,7 +41,7 @@ final class TransferWindow: NSWindowController, NSTableViewDataSource, NSTableVi
     private func updateButtons() {
         let item = items.indices.contains(table.selectedRow) ? items[table.selectedRow] : nil
         for (action, button) in buttons {
-            button.isEnabled = item != nil && (item?.isDownload != true || action == "local" || (action == "pause" && item?.state != "done" && item?.state != "stopped"))
+            button.isEnabled = !(item?.isFolder == true && ["overwrite", "reload"].contains(action)) && item != nil && (item?.isDownload != true || action == "local" || (action == "pause" && item?.state != "done" && item?.state != "stopped"))
         }
     }
     @objc private func performAction(_ sender: NSButton) {
@@ -48,6 +49,7 @@ final class TransferWindow: NSWindowController, NSTableViewDataSource, NSTableVi
         let item = items[table.selectedRow]
         if value == "local" { NSWorkspace.shared.activateFileViewerSelecting([item.local]); return }
         if item.isDownload == true && value != "pause" { return }
+        if item.isFolder == true && ["overwrite", "reload"].contains(value) { return }
         if value == "reload" && !item.editing { return }
         if value == "overwrite" && item.state != "conflict" { return }
         if ["overwrite", "reload"].contains(value), let window = window {

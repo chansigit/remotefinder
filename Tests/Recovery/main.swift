@@ -4,9 +4,15 @@ import Darwin
 signal(SIGPIPE, SIG_IGN)
 let app = NSApplication.shared
 var testErrors: [String] = []
+var testNamePrompt: ((String) -> Void)?
+var testNameDetail = ""
 var automaticAttempts = 0
 var failAutomatic = false
+var slowDownloads = false
+var testOpened: [URL] = []
+func testOpen(_ url: URL) -> Bool { testOpened.append(url); return true }
 func testSession(profile: ConnectionProfile, askpass: String, interactive: Bool = true) throws -> SFTPClient {
+    if slowDownloads { return SFTPClient(serverExecutable: "/usr/bin/python3", arguments: ["Tests/short_read_server.py", "--slow"]) }
     if !interactive {
         automaticAttempts += 1
         if failAutomatic {
@@ -51,6 +57,41 @@ controller.connect(profile)
 waitFor("initial connection") { !controller.busy && !controller.path.isEmpty }
 let original = controller.path
 
+let createItem = controller.table.menu!.items.first { $0.action == #selector(BrowserController.createFolder) }!
+precondition(controller.validateMenuItem(createItem), "create is available without a selection in an empty directory")
+controller.busy = true
+precondition(!controller.validateMenuItem(createItem), "create disabled while busy")
+controller.busy = false
+controller.createFolder()
+precondition(testNameDetail.contains(original))
+testNamePrompt = nil // Cancelling the name prompt performs no mutation.
+precondition(!FileManager.default.fileExists(atPath: root.appendingPathComponent("未命名文件夹").path))
+controller.search.stringValue = "does-not-match"
+controller.createFolder(); testNamePrompt?("新建 测试")
+waitFor("mkdir refresh selects created folder and clears search") {
+    !controller.busy && !controller.filtering && controller.visible.indices.contains(controller.table.selectedRow)
+        && controller.visible[controller.table.selectedRow].name == "新建 测试"
+}
+precondition(controller.path == original && controller.search.stringValue.isEmpty)
+controller.createFolder(); testNamePrompt?("新建 测试")
+waitFor("mkdir collision is reported") { !controller.busy && testErrors.contains { $0.contains("新建文件夹失败") } }
+precondition(controller.client?.isUsable == true)
+testErrors.removeAll()
+controller.createFolder(); testNamePrompt?(".hidden-folder")
+waitFor("hidden folder is visible and selected") {
+    !controller.busy && !controller.filtering && controller.visible.indices.contains(controller.table.selectedRow)
+        && controller.visible[controller.table.selectedRow].name == ".hidden-folder"
+}
+precondition(controller.showHidden)
+controller.createFolder()
+let stalePrompt = testNamePrompt
+controller.navigate("child")
+waitFor("navigate before stale create confirmation") { !controller.busy && controller.path == original + "/child" }
+stalePrompt?("wrong-directory")
+precondition(!controller.busy && !FileManager.default.fileExists(atPath: root.appendingPathComponent("wrong-directory").path))
+controller.connect(profile)
+waitFor("reset history after mkdir checks") { !controller.busy && controller.path == original }
+
 controller.client!.cancel()
 controller.navigate("child")
 waitFor("failed navigation is replayed on a fresh session") { !controller.busy && controller.path == original + "/child" }
@@ -77,13 +118,15 @@ precondition(automaticAttempts == 3 && controller.connectionMonitor == nil)
 controller.connect(profile)
 waitFor("manual connection after failure") { !controller.busy && controller.client?.isUsable == true }
 var mutations = 0
-controller.run("rename fixture", mutation: true) { session in
+controller.run("mkdir fixture", mutation: true) { session in
     mutations += 1
+    try session.createDirectory(in: original, name: "lost-reply-folder")
     session.cancel()
-    throw RemoteError("lost rename response")
+    throw RemoteError("lost mkdir response")
 } completion: { _ in preconditionFailure("failed rename completed") }
 waitFor("mutation recovery") { automaticAttempts == 4 && !controller.busy }
-precondition(mutations == 1 && testErrors.contains { $0.contains("重命名结果未确认") })
+precondition(FileManager.default.fileExists(atPath: root.appendingPathComponent("lost-reply-folder").path))
+precondition(mutations == 1 && testErrors.contains { $0.contains("远程修改结果未确认") })
 
 failAutomatic = true
 controller.client!.cancel()
@@ -179,6 +222,82 @@ waitFor("return for keyboard open") { !controller.busy && !controller.filtering 
 controller.table.selectRowIndexes(IndexSet(integer: controller.visible.firstIndex(where: { $0.name == "child" })!), byExtendingSelection: false)
 controller.table.openSelection?()
 waitFor("keyboard open still uses selection") { !controller.busy && controller.path == original + "/child" }
+controller.navigate(original)
+waitFor("ready for cancellation") { !controller.busy && !controller.filtering && controller.path == original }
+let selectedFile = controller.visible.firstIndex(where: { $0.name == "dragged.txt" })!
+controller.table.selectRowIndexes(IndexSet(integer: selectedFile), byExtendingSelection: false)
+pump(0.1)
+precondition(controller.openingDownload == nil && testOpened.isEmpty, "single click only selects")
+let browsingSession = controller.client!
+let attemptsBeforeCancel = automaticAttempts
+slowDownloads = true
+controller.openSelected()
+precondition(!controller.cancelDownloadButton.isHidden && controller.busy)
+waitFor("download starts writing its temporary copy") {
+    let enumerator = FileManager.default.enumerator(at: controller.downloadCache.root, includingPropertiesForKeys: [.fileSizeKey])
+    return (enumerator?.allObjects as? [URL] ?? []).contains { $0.pathExtension == "partial" && ((try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 0 }
+}
+controller.cancelDownload(); slowDownloads = false
+precondition(controller.client === browsingSession && browsingSession.isUsable && !controller.busy && controller.cancelDownloadButton.isHidden)
+waitFor("cancel removes entire download cache folder") { (try? FileManager.default.contentsOfDirectory(atPath: controller.downloadCache.root.path).isEmpty) == true }
+pump(0.2)
+precondition(testOpened.isEmpty && automaticAttempts == attemptsBeforeCancel, "cancel cannot open or retry the download")
+controller.download(dropFile.path, name: "dragged.txt")
+controller.worker.sync {} // Completion is queued to main but has not opened the editor yet.
+controller.cancelDownload()
+waitFor("late completion is discarded without opening") {
+    let editing = URL(fileURLWithPath: ProcessInfo.processInfo.environment["RF_TRANSFER_TEST_ROOT"]!).appendingPathComponent("editing")
+    return (try? FileManager.default.contentsOfDirectory(atPath: editing.path).isEmpty) == true
+}
+precondition(testOpened.isEmpty)
+controller.download(dropFile.path, name: "dragged.txt")
+waitFor("normal download still opens and enables text sync") { testOpened.count == 1 && !controller.busy && controller.transferItems.contains { $0.editing && $0.local == testOpened[0] } }
+precondition(controller.cancelDownloadButton.isHidden)
 controller.stopTransfers()
 controller.disconnect()
-print("PASS: controller recovery; idle detection, navigation replay, bounded read retry, no mutation replay, retry budget, cancel and server switch")
+let tabState = URL(fileURLWithPath: ProcessInfo.processInfo.environment["RF_TRANSFER_TEST_ROOT"]!).appendingPathComponent("tabs")
+let sharedTransfers = TransferManager(root: tabState) { _, _ in SFTPClient(serverExecutable: "/usr/libexec/sftp-server") }
+let firstTab = BrowserController(transfers: sharedTransfers)
+let secondTab = BrowserController(transfers: sharedTransfers)
+let firstFolder = root.appendingPathComponent("server-a")
+let secondFolder = root.appendingPathComponent("server-b")
+try FileManager.default.createDirectory(at: firstFolder.appendingPathComponent("sub"), withIntermediateDirectories: true)
+try FileManager.default.createDirectory(at: secondFolder, withIntermediateDirectories: true)
+firstTab.connect(ConnectionProfile(host: "server-a", path: firstFolder.path))
+secondTab.connect(ConnectionProfile(host: "server-b", path: secondFolder.path))
+waitFor("independent tab connections") { !firstTab.busy && !secondTab.busy && !firstTab.filtering && !secondTab.filtering }
+precondition(firstTab.client !== secondTab.client && firstTab.path != secondTab.path)
+firstTab.openingDownloadID = UUID()
+secondTab.manageCache()
+precondition(testErrors.last?.contains("各标签页") == true && !secondTab.cacheBusy, "cache clear blocked while any tab is downloading")
+firstTab.openingDownloadID = nil
+firstTab.navigate("sub")
+waitFor("first tab navigates independently") { !firstTab.busy && firstTab.path.hasSuffix("/sub") }
+let secondCanonical = try secondTab.client!.realpath(secondFolder.path)
+precondition(secondTab.path == secondCanonical && secondTab.backHistory.isEmpty)
+var newTabConnection: ConnectionProfile?
+firstTab.onNewTab = { newTabConnection = $0 }
+firstTab.newTab()
+precondition(newTabConnection?.host == "server-a" && newTabConnection?.path == firstTab.path)
+firstTab.navigate(firstFolder.path)
+waitFor("first tab ready for folder drop") { !firstTab.busy && !firstTab.filtering && firstTab.visible.count == 1 }
+firstTab.table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+firstTab.openInNewTab()
+precondition(newTabConnection?.path == firstTab.path + "/sub", "open in new tab uses clicked folder")
+let uploadFolder = root.appendingPathComponent("拖入的文件夹")
+try FileManager.default.createDirectory(at: uploadFolder.appendingPathComponent("nested/empty"), withIntermediateDirectories: true)
+try Data("folder drop".utf8).write(to: uploadFolder.appendingPathComponent("nested/.hidden"))
+let folderDrop = FileDrop(); folderDrop.draggingPasteboard.writeObjects([uploadFolder as NSURL])
+precondition(firstTab.tableView(firstTab.table, acceptDrop: folderDrop, row: -1, dropOperation: .above))
+firstTab.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: firstTab.window))
+waitFor("folder upload continues after closing originating tab") { secondTab.transferItems.contains { $0.isFolder == true && $0.state == "done" } }
+precondition(firstTab.client == nil && secondTab.client?.isUsable == true)
+precondition(firstTab.window?.tab.title == "新建连接", "disconnected tabs do not retain stale connection names")
+let deliveredFolder = firstFolder.appendingPathComponent("拖入的文件夹")
+let deliveredBytes = try Data(contentsOf: deliveredFolder.appendingPathComponent("nested/.hidden"))
+precondition(deliveredBytes == Data("folder drop".utf8))
+precondition(FileManager.default.fileExists(atPath: deliveredFolder.appendingPathComponent("nested/empty").path))
+precondition(secondTab.transferWindow == nil, "folder transfer remains in background")
+secondTab.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: secondTab.window))
+sharedTransfers.shutdown()
+print("PASS: independent tabs, folder drag upload, shared queue survives tab close; controller recovery; create-folder selection, collision, stale prompt and no replay; idle detection, navigation replay, bounded read retry, no mutation replay, retry budget, cancel and server switch")

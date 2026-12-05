@@ -176,6 +176,74 @@ func tests() throws {
     let emptyFolder = root.appendingPathComponent("empty-folder")
     try fm.createDirectory(at: emptyFolder, withIntermediateDirectories: false)
     try session.downloadExport(emptyFolder.path, to: root.appendingPathComponent("empty-export")) { done, total in precondition(done == 0 && total == 0) }
-    print("PASS: real SFTP upload, cancellation and verified offset resume, commit reconciliation, atomic replacement, permissions, conflicts, corrupt partials, empty files, symlinks; real local atomic saves, rapid saves, conflict resolution, stop and persisted queue")
+    let uploadedTree = root.appendingPathComponent("uploaded-tree")
+    let stagedTree = root.appendingPathComponent(".folder-resume.partial")
+    let interruptedTree = SFTPClient(serverExecutable: "/usr/libexec/sftp-server"); try interruptedTree.start()
+    try rejected("folder cancellation") {
+        _ = try interruptedTree.uploadFolder(tree, to: uploadedTree.path, temporary: stagedTree.path) { phase, done, _ in
+            if phase == "上传文件夹" && done >= 131072 { interruptedTree.cancel() }
+        }
+    }
+    try check(!fm.fileExists(atPath: uploadedTree.path) && fm.fileExists(atPath: stagedTree.path), "cancelled folder stays hidden and resumable")
+    var folderProgress: UInt64 = 0
+    let folderHash = try session.uploadFolder(tree, to: uploadedTree.path, temporary: stagedTree.path) { _, done, total in
+        precondition(done >= folderProgress && done <= total); folderProgress = done
+    }
+    try check(folderProgress == UInt64(data.count + 6), "folder upload reports aggregate monotonic progress")
+    try check(try Data(contentsOf: uploadedTree.appendingPathComponent("nested/中文 file.bin")) == data, "folder resume preserves exact bytes")
+    try check(fm.fileExists(atPath: uploadedTree.appendingPathComponent("nested/empty").path), "folder upload preserves empty directories")
+    try check(try Data(contentsOf: uploadedTree.appendingPathComponent(".hidden")) == Data("hidden".utf8), "folder upload preserves hidden files")
+    try check(!fm.fileExists(atPath: stagedTree.path), "successful folder upload commits staging directory")
+    try check(try session.uploadFolder(tree, to: uploadedTree.path, temporary: stagedTree.path) { _, _, _ in } == folderHash, "lost folder commit reply reconciles exact remote tree")
+    try Data("keep remote".utf8).write(to: uploadedTree.appendingPathComponent("extra"))
+    try rejected("existing folder conflict") { _ = try session.uploadFolder(tree, to: uploadedTree.path, temporary: stagedTree.path) { _, _, _ in } }
+    try check(try Data(contentsOf: uploadedTree.appendingPathComponent("extra")) == Data("keep remote".utf8), "folder conflict never merges or deletes")
+    try fm.createSymbolicLink(atPath: stagedTree.path, withDestinationPath: uploadedTree.path)
+    try rejected("remote staging symlink") { _ = try session.uploadFolder(tree, to: root.appendingPathComponent("escape").path, temporary: stagedTree.path) { _, _, _ in } }
+    try fm.removeItem(at: stagedTree)
+    try fm.createSymbolicLink(atPath: tree.appendingPathComponent("loop").path, withDestinationPath: tree.path)
+    try rejected("local folder symlink loop") { _ = try UploadTree(tree) }
+    try fm.removeItem(at: tree.appendingPathComponent("loop"))
+    _ = try session.uploadFolder(emptyFolder, to: root.appendingPathComponent("empty-upload").path, temporary: stagedTree.path) { _, done, total in precondition(done == 0 && total == 0) }
+    try check(fm.fileExists(atPath: root.appendingPathComponent("empty-upload").path), "empty folder uploads")
+
+    let folderState = root.appendingPathComponent("folder-queue")
+    let folderDestination = root.appendingPathComponent("folder-destination")
+    try fm.createDirectory(at: folderDestination, withIntermediateDirectories: true)
+    let folderManager = TransferManager(root: folderState) { _, _ in SFTPClient(serverExecutable: "/usr/libexec/sftp-server") }
+    var folderItems: [TransferItem] = []
+    folderManager.onChange = { folderItems = $0 }
+    var observerA = 0, observerB = 0
+    let observerID = UUID()
+    folderManager.observe(observerID) { _ in observerA += 1 }
+    folderManager.observe(UUID()) { _ in observerB += 1 }
+    folderManager.add([tree], connection: connection, directory: folderDestination.path)
+    try waitFor("folder snapshot prepared") { folderItems.first?.snapshot != nil }
+    let folderID = folderItems[0].id
+    folderManager.action(folderID, "pause")
+    try waitFor("folder task stops") { folderItems.first?.state == "stopped" }
+    try check(observerA > 0 && observerB > 0, "shared transfer observers both receive updates")
+    folderManager.removeObserver(observerID)
+    let oldObserverA = observerA
+    folderManager.shutdown(); pump(0.2)
+    let restoredFolder = TransferManager(root: folderState) { _, _ in SFTPClient(serverExecutable: "/usr/libexec/sftp-server") }
+    defer { restoredFolder.shutdown() }
+    var restoredFolders: [TransferItem] = []
+    restoredFolder.onChange = { restoredFolders = $0 }
+    try waitFor("folder task persisted") { restoredFolders.first?.id == folderID }
+    try check(restoredFolders.first?.isFolder == true, "folder type survives restart")
+    try Data("changed after snapshot".utf8).write(to: tree.appendingPathComponent(".hidden"))
+    restoredFolder.action(folderID, "retry")
+    try waitFor("folder task resumes after restart") { restoredFolders.first?.state == "done" }
+    try check(try Data(contentsOf: folderDestination.appendingPathComponent("tree/.hidden")) == Data("hidden".utf8), "folder upload uses frozen snapshot")
+    try check(restoredFolders.first?.percent == 100 && restoredFolders.first?.snapshot == nil, "folder success releases snapshot and reports 100 percent")
+    try check(observerA == oldObserverA, "removed tab observer receives no further updates")
+    restoredFolder.add([tree], connection: connection, directory: folderDestination.path)
+    try waitFor("folder collision becomes actionable") { restoredFolders.last?.state == "conflict" }
+    restoredFolder.action(restoredFolders.last!.id, "copy")
+    try waitFor("folder keep-both completes") { restoredFolders.count == 2 && restoredFolders.last?.state == "done" }
+    try check(restoredFolders.last!.remote != restoredFolders.first!.remote, "keep-both has a distinct folder name")
+    try check(try Data(contentsOf: URL(fileURLWithPath: restoredFolders.last!.remote).appendingPathComponent(".hidden")) == Data("changed after snapshot".utf8), "keep-both preserves new folder contents")
+    print("PASS: recursive folder upload, aggregate progress, cancel/resume, restart, conflicts, keep-both, shared observers; real SFTP upload, cancellation and verified offset resume, commit reconciliation, atomic replacement, permissions, conflicts, corrupt partials, empty files, symlinks; real local atomic saves, rapid saves, conflict resolution, stop and persisted queue")
 }
 do { try tests() } catch { fputs("\(error.localizedDescription)\n", stderr); exit(1) }

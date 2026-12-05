@@ -8,6 +8,11 @@ private struct PromisedDownload {
     let transfers: TransferManager
 }
 
+private final class BrowserWindow: NSWindow {
+    var createTab: (() -> Void)?
+    override func newWindowForTab(_ sender: Any?) { createTab?() }
+}
+
 private final class FileTable: NSTableView {
     var openSelection: (() -> Void)?
     var renameSelection: (() -> Void)?
@@ -36,7 +41,7 @@ private final class FileRow: NSTableRowView {
     }
 }
 
-final class BrowserController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSFilePromiseProviderDelegate {
+final class BrowserController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSFilePromiseProviderDelegate, NSMenuItemValidation, NSWindowDelegate {
     private let promiseQueue: OperationQueue = {
         let queue = OperationQueue(); queue.name = "RemoteFinder.filePromises"; queue.maxConcurrentOperationCount = 1
         return queue
@@ -66,14 +71,46 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
     private var transferItems: [TransferItem] = []
     private var transferButton: NSButton!
     private let transferProgress = TransferProgress()
-    private lazy var transfers: TransferManager = {
+    private var openingDownload: SFTPClient?
+    private static var activeOpeningDownloads = Set<UUID>()
+    private static var sharedCacheBusy = false
+    private var openingDownloadID: UUID? {
+        didSet {
+            if let old = oldValue { Self.activeOpeningDownloads.remove(old) }
+            if let current = openingDownloadID { Self.activeOpeningDownloads.insert(current) }
+        }
+    }
+    private var cacheBusy: Bool {
+        get { Self.sharedCacheBusy }
+        set { Self.sharedCacheBusy = newValue }
+    }
+    private let downloadCache = DownloadCache.standard
+    private var cancelDownloadButton: NSButton!
+    private var cacheButton: NSButton!
+    private let suppliedTransfers: TransferManager?
+    private let transferObserverID = UUID()
+    let tabID = UUID()
+    let tabBar = BrowserTabBar()
+    var onTabInfoChange: (() -> Void)?
+    var onSwitchTab: ((Int) -> Void)?
+    var tabInfo: BrowserTabInfo {
+        let server = profile.map { connection in savedConnections.first(where: { $0.connection.sameServer(as: connection) })?.name ?? connection.host } ?? "选择服务器"
+        return BrowserTabInfo(id: tabID, title: path.isEmpty ? "新建连接" : (path == "/" ? "/" : (path as NSString).lastPathComponent), server: server, detail: "\(profile?.label ?? "尚未连接")\n\(path)")
+    }
+    var onNewTab: ((ConnectionProfile?) -> Void)?
+    var onActivate: (() -> Void)?
+    var onClose: (() -> Void)?
+    static func makeTransfers() -> TransferManager {
         let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/RemoteFinder/Transfers")
-        let manager = TransferManager(root: root) { connection, interactive in
+        return TransferManager(root: root) { connection, interactive in
             let executable = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
             let helper = executable.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources/askpass")
             return try SFTPClient(profile: connection, askpass: helper.path, interactive: interactive)
         }
-        manager.onChange = { [weak self] items in
+    }
+    private lazy var transfers: TransferManager = {
+        let manager = suppliedTransfers ?? Self.makeTransfers()
+        manager.observe(transferObserverID) { [weak self] items in
             guard let self = self else { return }
             let changed = items.filter { item in item.baseline != nil && item.baseline != self.transferItems.first(where: { $0.id == item.id })?.baseline }
             if !changed.isEmpty { self.cache.removeAll() }
@@ -126,25 +163,51 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         let formatter = DateFormatter(); formatter.dateStyle = .medium; formatter.timeStyle = .short; return formatter
     }()
 
-    init() {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 700),
+    init(transfers: TransferManager? = nil) {
+        self.suppliedTransfers = transfers
+        let window = BrowserWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 700),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "RemoteFinder"
+        window.tabbingIdentifier = "RemoteFinder.browser"; window.tabbingMode = .disallowed
+        window.tab.title = "新建连接"
         window.minSize = NSSize(width: 960, height: 520)
         window.titlebarAppearsTransparent = false
         window.appearance = NSAppearance(named: .aqua)
         window.isOpaque = true; window.backgroundColor = .windowBackgroundColor
-        window.standardWindowButton(.closeButton)?.toolTip = "关闭 RemoteFinder"
+        window.standardWindowButton(.closeButton)?.toolTip = "关闭当前标签页（⌘W）；后台传输继续"
         window.standardWindowButton(.miniaturizeButton)?.toolTip = "最小化窗口"
         window.standardWindowButton(.zoomButton)?.toolTip = "缩放窗口 / 进入全屏"
         super.init(window: window)
+        window.delegate = self
+        window.createTab = { [weak self] in self?.newTab() }
         if let data = UserDefaults.standard.data(forKey: "connections"), let saved = try? JSONDecoder().decode([ConnectionProfile].self, from: data) { profiles = saved }
         buildInterface()
-        _ = transfers
+        _ = self.transfers
         window.center()
         updateControls()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc func newTab() { onNewTab?(profile) }
+    @objc func nextTab() { onSwitchTab?(1) }
+    @objc func previousTab() { onSwitchTab?(-1) }
+    @objc func closeTab() { window?.performClose(nil) }
+    @objc func openInNewTab() {
+        guard !busy, !filtering, var connection = profile,
+              visible.indices.contains(table.selectedRow), visible[table.selectedRow].attributes.isDirectory else { return }
+        connection.path = childPath(visible[table.selectedRow].name)
+        onNewTab?(connection)
+    }
+    func windowDidBecomeKey(_ notification: Notification) {
+        savedLocations = SavedLocation.load(); savedConnections = SavedLocation.load(key: "savedConnections")
+        if let data = UserDefaults.standard.data(forKey: "connections"), let saved = try? JSONDecoder().decode([ConnectionProfile].self, from: data) { profiles = saved }
+        rebuildSidebar(); onActivate?()
+    }
+    func windowWillClose(_ notification: Notification) {
+        disconnect(); transfers.removeObserver(transferObserverID)
+        if suppliedTransfers == nil { transfers.shutdown() }
+        transferWindow?.close(); onClose?()
+    }
 
     private func label(_ text: String, size: CGFloat = 12, color: NSColor = .secondaryLabelColor) -> NSTextField {
         let view = NSTextField(labelWithString: text)
@@ -153,7 +216,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
     }
     private func button(_ title: String, _ symbol: String, _ action: Selector) -> NSButton {
         let view = NSButton(title: title, target: self, action: action)
-        view.bezelStyle = .texturedRounded
+        view.bezelStyle = .texturedRounded; view.isBordered = false
         view.contentTintColor = teal
         view.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
         view.imagePosition = .imageOnly; view.toolTip = title
@@ -187,7 +250,9 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         rail.addSubview(footnote); footnote.translatesAutoresizingMaskIntoConstraints = false
 
         let content = NSView(); root.addSubview(content); content.translatesAutoresizingMaskIntoConstraints = false
-        let chrome = glass(.headerView, radius: 8)
+        content.addSubview(tabBar); tabBar.translatesAutoresizingMaskIntoConstraints = false
+        tabBar.onNew = { [weak self] in self?.newTab() }
+        let chrome = glass(.headerView, radius: 6)
         content.addSubview(chrome); chrome.translatesAutoresizingMaskIntoConstraints = false
         backButton = button("后退：返回上一个目录", "chevron.left", #selector(goBack))
         forwardButton = button("前进：打开下一个目录", "chevron.right", #selector(goForward))
@@ -208,16 +273,6 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         toolbar.spacing = 4; toolbar.orientation = .horizontal
         chrome.addSubview(toolbar); toolbar.translatesAutoresizingMaskIntoConstraints = false
 
-        folderTitle.font = .systemFont(ofSize: 20, weight: .semibold); folderTitle.lineBreakMode = .byTruncatingMiddle
-        folderSubtitle.font = .systemFont(ofSize: 12); folderSubtitle.textColor = .secondaryLabelColor
-        folderSubtitle.lineBreakMode = .byTruncatingMiddle
-        let folderIcon = NSImageView(image: NSImage(systemSymbolName: "folder.fill", accessibilityDescription: nil)!)
-        folderIcon.contentTintColor = teal
-        let heading = NSStackView(views: [folderIcon, folderTitle]); heading.spacing = 8
-        content.addSubview(heading); heading.translatesAutoresizingMaskIntoConstraints = false
-        content.addSubview(folderSubtitle); folderSubtitle.translatesAutoresizingMaskIntoConstraints = false
-        folderIcon.widthAnchor.constraint(equalToConstant: 24).isActive = true
-        folderIcon.heightAnchor.constraint(equalToConstant: 24).isActive = true
         content.addSubview(pathBar); pathBar.translatesAutoresizingMaskIntoConstraints = false
         pathBar.onNavigate = { [weak self] destination in self?.navigate(destination) }
 
@@ -241,14 +296,18 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         table.openSelection = { [weak self] in self?.openSelected() }
         table.renameSelection = { [weak self] in self?.renameSelected() }
         let menu = NSMenu()
-        for (title, action) in [("打开", #selector(openSelected)), ("重命名…", #selector(renameSelected))] {
+        for (title, action) in [("打开", #selector(openSelected)), ("在新标签页中打开", #selector(openInNewTab)), ("重命名…", #selector(renameSelected))] {
             let item = menu.addItem(withTitle: title, action: action, keyEquivalent: ""); item.target = self
         }
+        menu.addItem(.separator())
+        let newFolder = menu.addItem(withTitle: "新建文件夹…", action: #selector(createFolder), keyEquivalent: "")
+        newFolder.target = self; newFolder.toolTip = "在当前远程目录下新建文件夹（⇧⌘N）"
+        scroll.menu = menu; emptyLabel.menu = menu; emptyIcon.menu = menu
         table.registerForDraggedTypes([.fileURL])
         table.allowsMultipleSelection = true
         table.setDraggingSourceOperationMask(.copy, forLocal: false)
         table.setDraggingSourceOperationMask([], forLocal: true)
-        table.toolTip = "将文件或文件夹拖到 Finder 或桌面下载（包含子目录）；将本地文件拖入这里上传。"
+        table.toolTip = "将文件或文件夹拖到 Finder 或桌面下载（包含子目录）；将本地文件或文件夹拖入这里上传（包含子目录）。"
         table.menu = menu
         table.setAccessibilityLabel("远程文件")
         emptyLabel.alignment = .center; emptyLabel.textColor = .secondaryLabelColor; emptyLabel.font = .systemFont(ofSize: 14)
@@ -267,7 +326,12 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         transferProgress.onClick = { [weak self] in self?.showTransfers() }
         transferProgress.widthAnchor.constraint(equalToConstant: 96).isActive = true
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let footer = NSStackView(views: [spinner, status, transferProgress, transferButton]); footer.orientation = .horizontal; footer.spacing = 8
+        cancelDownloadButton = NSButton(title: "取消下载", target: self, action: #selector(cancelDownload))
+        cancelDownloadButton.bezelStyle = .recessed
+        cancelDownloadButton.toolTip = "立即取消为本地打开而进行的下载，清理未完成副本；不会断开目录浏览连接"
+        cacheButton = NSButton(title: "缓存…", target: self, action: #selector(manageCache))
+        cacheButton.bezelStyle = .recessed; cacheButton.toolTip = "查看普通下载缓存占用并手动清空；保留编辑副本和上传数据"
+        let footer = NSStackView(views: [spinner, status, cancelDownloadButton, transferProgress, transferButton, cacheButton]); footer.orientation = .horizontal; footer.spacing = 8
         content.addSubview(footer); footer.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             backdrop.leadingAnchor.constraint(equalTo: root.leadingAnchor), backdrop.trailingAnchor.constraint(equalTo: root.trailingAnchor),
@@ -284,14 +348,12 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
             content.leadingAnchor.constraint(equalTo: rail.trailingAnchor), content.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             content.topAnchor.constraint(equalTo: root.topAnchor), content.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             chrome.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12), chrome.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
-            chrome.topAnchor.constraint(equalTo: content.topAnchor, constant: 8), chrome.heightAnchor.constraint(equalToConstant: 40),
+            tabBar.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12), tabBar.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            tabBar.topAnchor.constraint(equalTo: content.topAnchor, constant: 8), tabBar.heightAnchor.constraint(equalToConstant: 42),
+            chrome.topAnchor.constraint(equalTo: tabBar.bottomAnchor, constant: 6), chrome.heightAnchor.constraint(equalToConstant: 36),
             toolbar.leadingAnchor.constraint(equalTo: chrome.leadingAnchor, constant: 8), toolbar.trailingAnchor.constraint(equalTo: chrome.trailingAnchor, constant: -8),
             toolbar.centerYAnchor.constraint(equalTo: chrome.centerYAnchor), toolbar.heightAnchor.constraint(equalToConstant: 30),
-            heading.leadingAnchor.constraint(equalTo: chrome.leadingAnchor, constant: 4), heading.trailingAnchor.constraint(lessThanOrEqualTo: chrome.trailingAnchor),
-            heading.topAnchor.constraint(equalTo: chrome.bottomAnchor, constant: 12),
-            folderSubtitle.leadingAnchor.constraint(equalTo: heading.leadingAnchor, constant: 32), folderSubtitle.trailingAnchor.constraint(equalTo: chrome.trailingAnchor),
-            folderSubtitle.topAnchor.constraint(equalTo: heading.bottomAnchor, constant: 2),
-            pathBar.topAnchor.constraint(equalTo: folderSubtitle.bottomAnchor, constant: 10), pathBar.leadingAnchor.constraint(equalTo: chrome.leadingAnchor),
+            pathBar.topAnchor.constraint(equalTo: chrome.bottomAnchor, constant: 8), pathBar.leadingAnchor.constraint(equalTo: chrome.leadingAnchor),
             pathBar.trailingAnchor.constraint(equalTo: chrome.trailingAnchor), pathBar.heightAnchor.constraint(equalToConstant: 32),
             fileGlass.topAnchor.constraint(equalTo: pathBar.bottomAnchor, constant: 8), fileGlass.leadingAnchor.constraint(equalTo: chrome.leadingAnchor),
             fileGlass.trailingAnchor.constraint(equalTo: chrome.trailingAnchor), fileGlass.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -8),
@@ -325,7 +387,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         connectionLabel.toolTip = profile?.label ?? "连接服务器后显示当前连接"
         sidebar.addArrangedSubview(connectionLabel)
         let homeButton = NSButton(title: "个人目录", target: self, action: #selector(goHome))
-        homeButton.bezelStyle = .recessed; homeButton.image = NSImage(systemSymbolName: "house", accessibilityDescription: nil)
+        homeButton.bezelStyle = .recessed; homeButton.isBordered = false; homeButton.image = NSImage(systemSymbolName: "house", accessibilityDescription: nil)
         homeButton.imagePosition = .imageLeading; homeButton.isEnabled = client != nil
         homeButton.toolTip = "打开当前服务器的个人目录"
         sidebar.addArrangedSubview(homeButton)
@@ -334,7 +396,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         if savedLocations.isEmpty { sidebar.addArrangedSubview(label("点击工具栏 ☆ 保存当前目录", size: 11)) }
         for (index, location) in savedLocations.enumerated() {
             let item = NSButton(title: location.name, target: self, action: #selector(openSavedLocation(_:)))
-            item.tag = index; item.bezelStyle = .recessed; item.alignment = .left; item.lineBreakMode = .byTruncatingTail
+            item.tag = index; item.bezelStyle = .recessed; item.isBordered = false; item.alignment = .left; item.lineBreakMode = .byTruncatingTail
             item.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil); item.imagePosition = .imageLeading
             item.contentTintColor = teal
             item.toolTip = "打开收藏：\(location.name)\n\(location.connection.label)\n\(location.connection.path)"
@@ -349,7 +411,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         sidebar.addArrangedSubview(label("常用连接", size: 11))
         for (index, connection) in savedConnections.enumerated() {
             let item = NSButton(title: connection.name, target: self, action: #selector(openSavedConnection(_:)))
-            item.tag = index; item.bezelStyle = .recessed; item.alignment = .left; item.lineBreakMode = .byTruncatingTail
+            item.tag = index; item.bezelStyle = .recessed; item.isBordered = false; item.alignment = .left; item.lineBreakMode = .byTruncatingTail
             item.image = NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: nil); item.imagePosition = .imageLeading
             item.contentTintColor = teal; item.toolTip = "连接 \(connection.name)\n\(connection.connection.label)\n\(connection.connection.path)"
             let more = button("编辑或移除连接“\(connection.name)”", "ellipsis", #selector(manageSavedConnection(_:)))
@@ -364,7 +426,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         if profiles.isEmpty { sidebar.addArrangedSubview(label("成功连接后会保存在这里", size: 11)) }
         for (index, connection) in profiles.enumerated() {
             let item = NSButton(title: connection.label, target: self, action: #selector(connectRecent(_:)))
-            item.tag = index; item.bezelStyle = .recessed; item.alignment = .left
+            item.tag = index; item.bezelStyle = .recessed; item.isBordered = false; item.alignment = .left
             item.lineBreakMode = .byTruncatingMiddle; item.toolTip = "连接 \(connection.label) 并打开\n\(connection.path)"
             item.image = NSImage(systemSymbolName: "server.rack", accessibilityDescription: nil); item.imagePosition = .imageLeading
             let save = button("保存此最近连接为常用连接", "star", #selector(saveRecentConnection(_:)))
@@ -374,7 +436,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
             item.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         }
         let add = NSButton(title: "+  新建连接…", target: self, action: #selector(showConnect))
-        add.bezelStyle = .recessed; add.toolTip = "添加 SSH / SFTP 连接（⌘K）"; sidebar.addArrangedSubview(add)
+        add.bezelStyle = .recessed; add.isBordered = false; add.toolTip = "添加 SSH / SFTP 连接（⌘K）"; sidebar.addArrangedSubview(add)
         sidebar.setCustomSpacing(16, after: add)
         let help = NSTextField(wrappingLabelWithString: "⌘D  收藏当前目录\nReturn  重命名选中项目\n⌘O  打开选中文件\n⌘L  输入路径\n⇧⌘.  显示隐藏文件")
         help.font = .systemFont(ofSize: 11); help.textColor = .tertiaryLabelColor
@@ -509,6 +571,39 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         }
     }
 
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(openInNewTab) {
+            return !busy && !filtering && client?.isUsable == true && visible.indices.contains(table.selectedRow) && visible[table.selectedRow].attributes.isDirectory
+        }
+        if menuItem.action == #selector(createFolder) {
+            return !busy && !path.isEmpty && client?.isUsable == true && window?.attachedSheet == nil
+        }
+        if menuItem.action == #selector(openSelected) || menuItem.action == #selector(renameSelected) {
+            return !busy && !filtering && client?.isUsable == true && visible.indices.contains(table.selectedRow)
+        }
+        return true
+    }
+
+    @objc func createFolder() {
+        guard !busy, !path.isEmpty, client?.isUsable == true else { return }
+        let directory = path; let token = generation
+        askName(title: "新建远程文件夹", detail: "创建位置：\(directory)\n不会覆盖已有的同名文件或文件夹。", value: "未命名文件夹", action: "创建") { [weak self] name in
+            guard let self = self, self.generation == token, self.path == directory, !self.busy else { return }
+            self.run("正在新建文件夹…", mutation: true) { session in
+                try session.createDirectory(in: directory, name: name)
+            } completion: { [weak self] _ in
+                guard let self = self else { return }
+                self.cache.removeAll()
+                self.run("已创建，正在刷新目录…", retryRead: true) { session in try session.list(directory) } completion: { [weak self] entries in
+                    guard let self = self else { return }
+                    if name.hasPrefix("."), !self.showHidden { self.toggleHidden() }
+                    self.display(entries, at: directory, selecting: name)
+                    self.status.stringValue = "已创建文件夹“\(name)”"
+                }
+            }
+        }
+    }
+
     @objc func renameSelected() {
         guard !busy, !filtering, client?.isUsable == true, let current = profile, visible.indices.contains(table.selectedRow) else { return }
         let entry = visible[table.selectedRow]; let directory = path; let token = generation
@@ -579,7 +674,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
 
     @objc private func connectRecent(_ sender: NSButton) { connect(profiles[sender.tag]) }
 
-    private func connect(_ connection: ConnectionProfile) {
+    func connect(_ connection: ConnectionProfile) {
         let session: SFTPClient
         do {
             let executable = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
@@ -617,7 +712,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         connectionMonitor = timer
     }
 
-    // Only reads can be replayed. A lost rename response leaves its outcome unknown.
+    // Only reads can be replayed. A lost mutation response leaves its outcome unknown.
     private func run<T>(_ message: String, retryRead: Bool = false, mutation: Bool = false, recoverOnFailure: Bool = true,
                         operation: @escaping (SFTPClient) throws -> T, completion: @escaping (T) -> Void) {
         guard let session = client, !busy else { return }
@@ -646,7 +741,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
                         self.recoverConnection(resume: retryRead ? { [weak self] in
                             self?.run(message, recoverOnFailure: false, operation: operation, completion: completion)
                         } : nil)
-                        if mutation { self.showError("重命名结果未确认，恢复连接后请检查目录，避免重复操作。\n\n" + detail) }
+                        if mutation { self.showError("远程修改结果未确认，恢复连接后请检查目录，避免重复操作。\n\n" + detail) }
                         else if !retryRead { self.showError(detail) }
                         return
                     }
@@ -721,6 +816,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
     }
 
     private func saveConnection() {
+        if let data = UserDefaults.standard.data(forKey: "connections"), let saved = try? JSONDecoder().decode([ConnectionProfile].self, from: data) { profiles = saved }
         guard var connection = profile else { return }
         connection.path = path
         let updated = [connection] + profiles.filter { !$0.sameServer(as: connection) }.prefix(9)
@@ -759,8 +855,11 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         path = resolved; profile?.path = resolved; entries = contents; pathBar.setPath(resolved)
         folderTitle.stringValue = resolved == "/" ? "/" : (resolved as NSString).lastPathComponent
         folderSubtitle.stringValue = profile?.label ?? ""
+        window?.tab.title = "\(profile?.host ?? "") · \(folderTitle.stringValue)"
+        window?.tab.toolTip = "\(profile?.label ?? "")\n\(resolved)"
         window?.title = "\((resolved as NSString).lastPathComponent.isEmpty ? "/" : (resolved as NSString).lastPathComponent) — RemoteFinder"
         search.stringValue = ""; applyFilter(selecting: name)
+        onTabInfoChange?()
     }
     private func applyFilter(delay: TimeInterval = 0, selecting name: String? = nil) {
         let selected = name ?? (visible.indices.contains(table.selectedRow) ? visible[table.selectedRow].name : nil)
@@ -789,6 +888,8 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         updateControls()
     }
     private func updateControls() {
+        cancelDownloadButton.isHidden = openingDownload == nil
+        cacheButton.isEnabled = !cacheBusy
         let ready = client?.isUsable == true && !busy && !path.isEmpty
         backButton.isEnabled = ready && !backHistory.isEmpty
         forwardButton.isEnabled = ready && !forwardHistory.isEmpty
@@ -805,14 +906,16 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
     }
 
     @objc func disconnect() {
+        cancelDownload()
         connectionMonitor?.invalidate(); connectionMonitor = nil
         reconnectWork?.cancel(); reconnectWork = nil; status.toolTip = nil
         generation = UUID(); client?.cancel(); client = nil; profile = nil; busy = false
         path = ""; home = ""; entries.removeAll(); cache.removeAll(); backHistory.removeAll(); forwardHistory.removeAll()
         pathBar.setPath(""); search.stringValue = ""
+        window?.tab.title = "新建连接"; window?.tab.toolTip = "尚未连接 · ⌘K 连接服务器"
         window?.title = "RemoteFinder"; status.stringValue = "未连接 · ⌘K 连接服务器"
         folderTitle.stringValue = "远程文件"; folderSubtitle.stringValue = "连接你的服务器，像本地一样浏览。"
-        rebuildSidebar(); applyFilter(); updateControls()
+        rebuildSidebar(); applyFilter(); updateControls(); onTabInfoChange?()
     }
     @objc func refresh() {
         guard !busy else { return }
@@ -841,7 +944,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
     @objc func chooseUploads() {
         guard let connection = profile, !path.isEmpty else { return }
         let directory = path
-        let panel = NSOpenPanel(); panel.allowsMultipleSelection = true; panel.canChooseDirectories = false
+        let panel = NSOpenPanel(); panel.allowsMultipleSelection = true; panel.canChooseDirectories = true; panel.canChooseFiles = true; panel.prompt = "上传"; panel.message = "选择文件或文件夹，上传到当前远程目录"
         panel.beginSheetModal(for: window!) { [weak self] result in
             if result == .OK { self?.transfers.add(panel.urls, connection: connection, directory: directory) }
         }
@@ -891,7 +994,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
     @objc private func openClicked(_ sender: NSTableView) { open(row: sender.clickedRow) }
     @objc func openSelected() { open(row: table.selectedRow) }
     private func open(row: Int) {
-        guard !busy, !filtering, client?.isUsable == true, visible.indices.contains(row) else { return }
+        guard !busy, !filtering, !cacheBusy, client?.isUsable == true, visible.indices.contains(row) else { return }
         let entry = visible[row]; let remote = childPath(entry.name)
         if entry.attributes.isDirectory { navigate(remote); return }
         if let current = profile, let editing = transferItems.first(where: { $0.editing && $0.state != "stopped" && $0.connection.sameServer(as: current) && $0.remote == remote }) {
@@ -904,42 +1007,114 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         } else { download(remote, name: entry.name) }
     }
 
-    private func download(_ remote: String, name: String) {
-        guard client != nil, let connection = profile else { return }
-        let token = generation
-        run("正在下载 \(name)…", retryRead: true) { session -> (URL, String?) in
-            let root = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-                .appendingPathComponent("RemoteFinder", isDirectory: true).appendingPathComponent(UUID().uuidString, isDirectory: true)
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            var local = root.appendingPathComponent(name)
-            var lastUpdate = Date.distantPast
+    @objc func cancelDownload() {
+        guard let session = openingDownload else { return }
+        openingDownload = nil; openingDownloadID = nil
+        session.cancel(); busy = false
+        status.stringValue = "已取消下载 · 未完成副本会自动清理"
+        updateControls()
+    }
+
+    @objc func manageCache() {
+        guard !cacheBusy, let window = window, window.attachedSheet == nil else { return }
+        guard Self.activeOpeningDownloads.isEmpty else { showError("请先取消或等待各标签页的文件下载结束，再清空缓存。"); return }
+        cacheBusy = true; updateControls()
+        let storage = downloadCache
+        worker.async {
             do {
+                let size = try storage.size()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { Self.sharedCacheBusy = false; return }
+                    let alert = NSAlert(); alert.messageText = "下载缓存"
+                    alert.informativeText = "占用约 \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))\n\(storage.root.path)\n\n清空会删除用于本地打开的普通下载副本，无法撤销。正在用其他应用编辑缓存文件时，请先另存。\n\n自动同步的文本工作副本、上传/续传数据和拖到 Finder 的下载文件都会保留。"
+                    alert.addButton(withTitle: "清空下载缓存").toolTip = "删除此应用的普通下载缓存，释放本地空间"
+                    alert.addButton(withTitle: "取消").toolTip = "保留缓存并关闭窗口"
+                    alert.buttons[0].keyEquivalent = ""; alert.buttons[1].keyEquivalent = "\r"
+                    alert.beginSheetModal(for: window) { [weak self] response in
+                        guard let self = self else { Self.sharedCacheBusy = false; return }
+                        if response != .alertFirstButtonReturn { self.cacheBusy = false; self.updateControls(); return }
+                        self.worker.async {
+                            do {
+                                try storage.clear()
+                                DispatchQueue.main.async { [weak self] in
+                                    Self.sharedCacheBusy = false; self?.status.stringValue = "下载缓存已清空"; self?.updateControls()
+                                }
+                            } catch {
+                                let message = error.localizedDescription
+                                DispatchQueue.main.async { [weak self] in
+                                    Self.sharedCacheBusy = false; self?.updateControls(); self?.showError("缓存未能全部清空：" + message)
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch {
+                let message = error.localizedDescription
+                DispatchQueue.main.async { [weak self] in Self.sharedCacheBusy = false; self?.updateControls(); self?.showError(message) }
+            }
+        }
+    }
+
+    private func download(_ remote: String, name: String) {
+        guard !busy, !cacheBusy, client != nil, let connection = profile else { return }
+        let session: SFTPClient
+        do {
+            let executable = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
+            let helper = executable.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources/askpass")
+            session = try SFTPClient(profile: connection, askpass: helper.path)
+        } catch { showError(error.localizedDescription); return }
+        let token = UUID()
+        openingDownload = session; openingDownloadID = token; busy = true
+        status.stringValue = "正在下载 \(name)…"; updateControls()
+        let root = downloadCache.root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        worker.async {
+            defer { session.cancel() }
+            var ownedFolders = [root]
+            do {
+                try session.start()
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                var local = root.appendingPathComponent(name)
+                var lastUpdate = Date.distantPast
                 try session.download(remote, to: local) { completed, total in
                     guard Date().timeIntervalSince(lastUpdate) > 0.15 else { return }; lastUpdate = Date()
                     DispatchQueue.main.async { [weak self] in
-                        guard let self = self, self.generation == token else { return }
+                        guard let self = self, self.openingDownloadID == token else { return }
                         self.status.stringValue = "正在下载 \(name) · \(ByteCountFormatter.string(fromByteCount: Int64(clamping: completed), countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: Int64(clamping: total), countStyle: .file))"
                     }
                 }
-            } catch { try? FileManager.default.removeItem(at: root); throw error }
-            var baseline: String?
-            if try isEditableText(local), try session.attributesIfPresent(remote)?.isRegular == true {
-                baseline = try localFingerprint(local)
-                let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/RemoteFinder/Editing").appendingPathComponent(UUID().uuidString)
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                let workingCopy = folder.appendingPathComponent(name)
-                try FileManager.default.moveItem(at: local, to: workingCopy); local = workingCopy
+                var baseline: String?
+                if try isEditableText(local), try session.attributesIfPresent(remote)?.isRegular == true {
+                    baseline = try localFingerprint(local)
+                    let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/RemoteFinder/Editing").appendingPathComponent(UUID().uuidString)
+                    ownedFolders.append(folder)
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                    let workingCopy = folder.appendingPathComponent(name)
+                    try FileManager.default.moveItem(at: local, to: workingCopy); local = workingCopy
+                    try? FileManager.default.removeItem(at: root)
+                }
+                let result = (local, baseline); let folders = ownedFolders
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.openingDownloadID == token else {
+                        DispatchQueue.global(qos: .utility).async { for folder in folders { try? FileManager.default.removeItem(at: folder) } }
+                        return
+                    }
+                    self.openingDownload = nil; self.openingDownloadID = nil; self.busy = false; self.updateControls()
+                    if NSWorkspace.shared.open(result.0) {
+                        if let baseline = result.1 {
+                            self.transfers.watch(result.0, connection: connection, remote: remote, baseline: baseline)
+                            self.status.stringValue = "已打开 \(name) · 本地保存后自动同步"
+                        } else { self.status.stringValue = "已在本地打开 \(name) · 此文件不自动同步" }
+                    } else { self.showError("没有应用能够打开这个文件。缓存位置：\(result.0.path)") }
+                }
+            } catch {
+                for folder in ownedFolders { try? FileManager.default.removeItem(at: folder) }
+                let message = session.diagnosticMessage(error)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.openingDownloadID == token else { return }
+                    self.openingDownload = nil; self.openingDownloadID = nil; self.busy = false
+                    self.status.stringValue = "下载未完成 · 可重新双击下载"; self.updateControls(); self.showError(message)
+                }
             }
-            return (local, baseline)
-        } completion: { [weak self] result in
-            let local = result.0
-            if NSWorkspace.shared.open(local) {
-                if let baseline = result.1 {
-                    self?.transfers.watch(local, connection: connection, remote: remote, baseline: baseline)
-                    self?.status.stringValue = "已打开 \(name) · 本地保存后自动同步"
-                } else { self?.status.stringValue = "已在本地打开 \(name) · 此文件不自动同步" }
-            }
-            else { self?.showError("没有应用能够打开这个文件。缓存位置：\(local.path)") }
         }
     }
 

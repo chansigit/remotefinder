@@ -139,6 +139,23 @@ func test() throws {
     try server.rename(in: canonical, from: "renamed link", to: "linked file")
     try check(try server.list(canonical).count == 1207, "rename errors leave session usable")
     try check(server.isUsable, "ordinary permission and name errors preserve the connection")
+    let folderName = "新建 文件夹 ' $()"
+    try server.createDirectory(in: canonical, name: folderName)
+    try check(try server.stat(canonical + "/" + folderName).isDirectory, "mkdir creates exact Unicode name")
+    try rejects("existing folder") { try server.createDirectory(in: canonical, name: folderName) }
+    try rejects("existing file") { try server.createDirectory(in: canonical, name: name) }
+    try rejects("existing symlink") { try server.createDirectory(in: canonical, name: "linked folder") }
+    try check(try Data(contentsOf: source.appendingPathComponent(name)) == payload, "mkdir never overwrites files")
+    for invalid in ["", " ", ".", "..", "../outside", "nested/child", "bad\0name"] {
+        try rejects("unsafe folder name") { try server.createDirectory(in: canonical, name: invalid) }
+    }
+    let locked = source.appendingPathComponent("locked")
+    try fm.createDirectory(at: locked, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o500])
+    do {
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path) }
+        try rejects("mkdir without directory write permission") { try server.createDirectory(in: locked.path, name: "denied") }
+    }
+    try check(server.isUsable && (try server.list(canonical)).contains { $0.name == folderName }, "mkdir errors leave browsing usable")
     server.cancel()
     try rejects("cancelled session") { _ = try server.list(canonical) }
 
@@ -184,7 +201,26 @@ func test() throws {
     let killedBy = Date().addingTimeInterval(2)
     while kill(pid, 0) == 0 && Date() < killedBy { Thread.sleep(forTimeInterval: 0.02) }
     try check(kill(pid, 0) != 0, "stubborn child process is reaped after cancellation")
-    print("PASS: \(checks) checks; real OpenSSH SFTP server; 1,207 entries in \(String(format: "%.3f", duration))s; 2 MiB exact download; short/out-of-order replies")
+    let cacheRoot = root.appendingPathComponent("download-cache")
+    let cache = DownloadCache(root: cacheRoot)
+    try check(try cache.size() == 0, "missing cache has zero size")
+    try cache.clear()
+    try fm.createDirectory(at: cacheRoot.appendingPathComponent("nested"), withIntermediateDirectories: true)
+    try payload.write(to: cacheRoot.appendingPathComponent("nested/download.bin"))
+    try payload.write(to: cacheRoot.appendingPathComponent(".partial"))
+    let preserved = root.appendingPathComponent("editing-and-uploads")
+    try fm.createDirectory(at: preserved, withIntermediateDirectories: true)
+    try payload.write(to: preserved.appendingPathComponent("unsynced.txt"))
+    try fm.createSymbolicLink(at: cacheRoot.appendingPathComponent("outside"), withDestinationURL: preserved)
+    try check(try cache.size() >= Int64(payload.count), "cache reports disk occupancy without following external links")
+    try cache.clear()
+    try check(try cache.size() == 0 && fm.contentsOfDirectory(atPath: cacheRoot.path).isEmpty, "cache clear removes files, directories and incomplete copies")
+    try check(try Data(contentsOf: preserved.appendingPathComponent("unsynced.txt")) == payload, "clearing cache preserves editing and upload files outside cache")
+    let alias = root.appendingPathComponent("cache-alias")
+    try fm.createSymbolicLink(at: alias, withDestinationURL: preserved)
+    try rejects("symlink cache root") { try DownloadCache(root: alias).clear() }
+    try check(try Data(contentsOf: preserved.appendingPathComponent("unsynced.txt")) == payload, "unsafe cache root cannot delete outside files")
+    print("PASS: \(checks) checks; real OpenSSH SFTP server; 1,207 entries in \(String(format: "%.3f", duration))s; 2 MiB exact download; short/out-of-order replies; safe cache clearing")
 }
 
 do { try test() } catch { fputs("\(error.localizedDescription)\n", stderr); exit(1) }

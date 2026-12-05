@@ -73,7 +73,59 @@ if CommandLine.arguments.dropFirst().first == "--askpass" {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    var browser: BrowserController?
+    private var browsers: [BrowserController] = []
+    private weak var activeBrowser: BrowserController?
+    @objc func newTab() { if let browser = activeBrowser { browser.newTab() } else { addBrowser() } }
+    private lazy var transfers = BrowserController.makeTransfers()
+    private var fileMenu: NSMenu?
+    private func refreshTabs() {
+        let items = browsers.map { $0.tabInfo }
+        for browser in browsers { browser.tabBar.update(items, selected: browser.tabID) }
+    }
+    private func selectBrowser(_ browser: BrowserController) {
+        if let previous = activeBrowser, previous !== browser, let frame = previous.window?.frame {
+            previous.window?.orderOut(nil); browser.window?.setFrame(frame, display: false)
+        }
+        activeBrowser = browser
+        browser.showWindow(nil); browser.window?.makeKeyAndOrderFront(nil); browser.onActivate?()
+    }
+    private func addBrowser(connection: ConnectionProfile? = nil, beside previous: BrowserController? = nil) {
+        let browser = BrowserController(transfers: transfers)
+        browsers.append(browser)
+        browser.onActivate = { [weak self, weak browser] in
+            guard let self = self, let browser = browser else { return }
+            self.activeBrowser = browser
+            for item in self.fileMenu?.items ?? [] { item.target = item.action == #selector(AppDelegate.newTab) ? self : browser }
+            self.refreshTabs()
+        }
+        browser.onTabInfoChange = { [weak self] in self?.refreshTabs() }
+        browser.tabBar.onSelect = { [weak self] id in
+            guard let self = self, let target = self.browsers.first(where: { $0.tabID == id }) else { return }
+            self.selectBrowser(target)
+        }
+        browser.tabBar.onClose = { [weak self] id in self?.browsers.first(where: { $0.tabID == id })?.closeTab() }
+        browser.onSwitchTab = { [weak self, weak browser] offset in
+            guard let self = self, let index = self.browsers.firstIndex(where: { $0 === browser }), !self.browsers.isEmpty else { return }
+            self.selectBrowser(self.browsers[(index + offset + self.browsers.count) % self.browsers.count])
+        }
+        browser.onNewTab = { [weak self, weak browser] connection in self?.addBrowser(connection: connection, beside: browser) }
+        browser.onClose = { [weak self, weak browser] in
+            guard let self = self else { return }
+            let frame = browser?.window?.frame
+            self.browsers.removeAll { $0 === browser }
+            if self.activeBrowser === browser {
+                self.activeBrowser = nil
+                if let next = self.browsers.last {
+                    if let frame = frame { next.window?.setFrame(frame, display: false) }
+                    self.selectBrowser(next)
+                }
+            }
+            for item in self.fileMenu?.items ?? [] { item.target = item.action == #selector(AppDelegate.newTab) ? self : self.activeBrowser }
+            self.refreshTabs()
+        }
+        selectBrowser(browser)
+        if let connection = connection { browser.connect(connection) }
+    }
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.applicationIconImage = Bundle.main.image(forResource: "RemoteFinder")
         let menu = NSMenu()
@@ -83,10 +135,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appMenu.addItem(withTitle: "退出 RemoteFinder", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu; menu.addItem(appItem)
         let fileItem = NSMenuItem(); let fileMenu = NSMenu(title: "文件")
+        self.fileMenu = fileMenu
+        fileMenu.addItem(withTitle: "新建标签页", action: #selector(AppDelegate.newTab), keyEquivalent: "t")
+        fileMenu.items.last?.toolTip = "在新标签页打开当前连接；也可选择其他服务器"
+        fileMenu.addItem(withTitle: "关闭标签页", action: #selector(BrowserController.closeTab), keyEquivalent: "w")
+        fileMenu.addItem(withTitle: "下一个标签页", action: #selector(BrowserController.nextTab), keyEquivalent: "\t")
+        fileMenu.items.last?.keyEquivalentModifierMask = [.control]
+        fileMenu.addItem(withTitle: "上一个标签页", action: #selector(BrowserController.previousTab), keyEquivalent: "\t")
+        fileMenu.items.last?.keyEquivalentModifierMask = [.control, .shift]
+        fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "连接服务器…", action: #selector(BrowserController.showConnect), keyEquivalent: "k")
-        fileMenu.addItem(withTitle: "上传文件…", action: #selector(BrowserController.chooseUploads), keyEquivalent: "u")
+        fileMenu.addItem(withTitle: "新建文件夹…", action: #selector(BrowserController.createFolder), keyEquivalent: "n")
+        fileMenu.items.last?.keyEquivalentModifierMask = [.command, .shift]
+        fileMenu.items.last?.toolTip = "在当前远程目录下新建文件夹"
+        fileMenu.addItem(withTitle: "上传文件或文件夹…", action: #selector(BrowserController.chooseUploads), keyEquivalent: "u")
         fileMenu.addItem(withTitle: "传输与正在编辑…", action: #selector(BrowserController.showTransfers), keyEquivalent: "j")
         fileMenu.addItem(withTitle: "打开", action: #selector(BrowserController.openSelected), keyEquivalent: "o")
+        fileMenu.addItem(withTitle: "取消下载", action: #selector(BrowserController.cancelDownload), keyEquivalent: "")
+        fileMenu.addItem(withTitle: "管理下载缓存…", action: #selector(BrowserController.manageCache), keyEquivalent: "")
         fileMenu.addItem(withTitle: "收藏当前目录…", action: #selector(BrowserController.saveCurrentLocation), keyEquivalent: "d")
         fileMenu.addItem(withTitle: "重命名选中项目…", action: #selector(BrowserController.renameSelected), keyEquivalent: "")
         fileMenu.addItem(withTitle: "刷新", action: #selector(BrowserController.refresh), keyEquivalent: "r")
@@ -103,13 +169,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         editItem.submenu = editMenu; menu.addItem(editItem)
         NSApplication.shared.mainMenu = menu
-        browser = BrowserController()
-        for item in fileMenu.items { item.target = browser }
-        browser?.showWindow(nil)
+        addBrowser()
         NSApplication.shared.activate(ignoringOtherApps: true)
     }
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
-    func applicationWillTerminate(_ notification: Notification) { browser?.disconnect(); browser?.stopTransfers() }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { if let browser = activeBrowser ?? browsers.last { selectBrowser(browser) } else { addBrowser() } }; return true
+    }
+    func applicationWillTerminate(_ notification: Notification) { for browser in browsers { browser.disconnect() }; transfers.shutdown() }
 }
 
 let delegate = AppDelegate()

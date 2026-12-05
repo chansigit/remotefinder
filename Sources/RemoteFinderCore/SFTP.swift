@@ -324,6 +324,21 @@ public final class SFTPClient {
         return try FileAttributes(&reply)
     }
 
+    public func createDirectory(in directory: String, name: String) throws {
+        guard RemoteEntry.isSafeName(name), !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw RemoteError("文件夹名称不能为空、不能是 . 或 ..，也不能包含 / 或空字符。")
+        }
+        let prefix = directory == "/" ? "/" : directory + "/"
+        var body = try stringBody(prefix + name)
+        body.put32(0) // Let the server apply its default permissions and umask.
+        var reply = try expect(101, request(14, body))
+        let code = try reply.uint32()
+        guard code == 0 else {
+            let message = try reply.string()
+            throw RemoteError("新建文件夹失败（SFTP \(code)）：\(message)\n请检查是否有同名项目或目录写入权限。")
+        }
+    }
+
     public func rename(in directory: String, from oldName: String, to newName: String) throws {
         guard RemoteEntry.isSafeName(oldName), RemoteEntry.isSafeName(newName) else {
             throw RemoteError("名称不能为空、不能是 . 或 ..，也不能包含 / 或空字符。")
@@ -506,6 +521,95 @@ public final class SFTPClient {
         if expected != nil { rename.putString("posix-rename@openssh.com") }
         rename.putString(temporary); rename.putString(target)
         try statusOK(request(expected == nil ? 18 : 200, rename))
+        return digest
+    }
+
+    func uploadFolder(_ local: URL, to target: String, temporary: String,
+                      report output: (String, UInt64, UInt64) -> Void) throws -> String {
+        var reported: UInt64 = 0
+        func report(_ phase: String, _ completed: UInt64, _ total: UInt64) {
+            reported = max(reported, completed); output(phase, reported, total)
+        }
+        let parent = (target as NSString).deletingLastPathComponent
+        guard target.hasPrefix("/"), target != temporary,
+              (temporary as NSString).deletingLastPathComponent == parent else {
+            throw RemoteError("上传临时目录必须位于目标的同一目录。")
+        }
+        report("读取上传列表", 0, 0)
+        let tree = try UploadTree(local, check: checkCancellation)
+        let children = Dictionary(grouping: tree.entries) { entry -> String in
+            let parent = (entry.relative as NSString).deletingLastPathComponent
+            return parent == "." ? "" : parent
+        }
+        var hashes: [String: String] = [:]
+        var manifest = SHA256()
+        for entry in tree.entries {
+            try checkCancellation()
+            manifest.update(data: Data("\(entry.relative.utf8.count):\(entry.relative):\(entry.directory):\(entry.size):".utf8))
+            if !entry.directory {
+                let hash = try localFingerprint(local.appendingPathComponent(entry.relative), check: checkCancellation)
+                hashes[entry.relative] = hash; manifest.update(data: Data(hash.utf8))
+            }
+        }
+        let digest = "folder:" + manifest.finalize().map { String(format: "%02x", $0) }.joined()
+        func matches(_ base: String, contents: Bool) throws -> Bool {
+            guard try attributesIfPresent(base)?.isDirectory == true else { return false }
+            for directory in [""] + tree.entries.filter({ $0.directory }).map({ $0.relative }) {
+                let remote = directory.isEmpty ? base : base + "/" + directory
+                let actual = try list(remote)
+                let expected = children[directory] ?? []
+                guard actual.count == expected.count, Set(actual.map { $0.name }).count == actual.count else { return false }
+                let byName = Dictionary(uniqueKeysWithValues: actual.map { ($0.name, $0.attributes) })
+                for entry in expected {
+                    guard let attributes = byName[(entry.relative as NSString).lastPathComponent] else { return false }
+                    if entry.directory { if !attributes.isDirectory { return false } }
+                    else {
+                        guard attributes.isRegular, attributes.size == entry.size else { return false }
+                        if contents, try fingerprint(base + "/" + entry.relative) != hashes[entry.relative] { return false }
+                    }
+                }
+            }
+            return true
+        }
+        if try attributesIfPresent(target) != nil {
+            report("检查远程文件夹", 0, tree.total)
+            if try attributesIfPresent(temporary) == nil, try matches(target, contents: true) {
+                report("上传", tree.total, tree.total); return digest
+            }
+            throw TransferConflict(remoteHash: nil)
+        }
+        func ensureDirectory(_ remote: String) throws {
+            try checkCancellation()
+            if let attributes = try attributesIfPresent(remote) {
+                guard attributes.isDirectory else { throw RemoteError("续传目录被其他项目替换，请选择重新上传：\(remote)") }
+            } else {
+                try createDirectory(in: (remote as NSString).deletingLastPathComponent, name: (remote as NSString).lastPathComponent)
+            }
+        }
+        try ensureDirectory(temporary)
+        for entry in tree.entries where entry.directory { try ensureDirectory(temporary + "/" + entry.relative) }
+        var completed: UInt64 = 0
+        report("上传文件夹", 0, tree.total)
+        for entry in tree.entries where !entry.directory {
+            try checkCancellation()
+            let remote = temporary + "/" + entry.relative
+            let directory = (entry.relative as NSString).deletingLastPathComponent
+            let siblingNames = Set((children[directory == "." ? "" : directory] ?? []).map { ($0.relative as NSString).lastPathComponent })
+            let key = SHA256.hash(data: Data(entry.relative.utf8)).map { String(format: "%02x", $0) }.joined()
+            var name = ".remotefinder-" + key + ".partial"
+            while siblingNames.contains(name) { name = "_" + name }
+            _ = try upload(local.appendingPathComponent(entry.relative), to: remote,
+                           temporary: (remote as NSString).deletingLastPathComponent + "/" + name, expected: nil,
+                           verification: { phase, _, _ in report(phase, completed, tree.total) }) { count, _ in
+                report("上传文件夹", completed + count, tree.total)
+            }
+            completed += entry.size
+            report("上传文件夹", completed, tree.total)
+        }
+        report("正在提交文件夹", completed, tree.total)
+        guard try matches(temporary, contents: false) else { throw RemoteError("续传目录内容与上传副本不符，请选择重新上传。") }
+        if try attributesIfPresent(target) != nil { throw TransferConflict(remoteHash: nil) }
+        try rename(in: parent, from: (temporary as NSString).lastPathComponent, to: (target as NSString).lastPathComponent)
         return digest
     }
 

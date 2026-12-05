@@ -3,6 +3,7 @@ import os
 import select
 import struct
 import sys
+import time
 
 SIZE = 700123
 pending = []
@@ -36,6 +37,8 @@ try:
     while True:
         if pending and not select.select([0], [], [], 0.005)[0]:
             for request_id, offset, length in reversed(pending):
+                if "--slow" in sys.argv:
+                    time.sleep(0.02)
                 length = min(length, 7001, SIZE - offset)
                 data = bytes(((offset + i) * 31) % 256 for i in range(length))
                 send(103, request_id + string(data))

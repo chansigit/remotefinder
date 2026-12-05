@@ -12,6 +12,9 @@ swiftc Sources/RemoteFinderCore/RemotePath.swift Sources/RemoteFinder/RemotePath
 swiftc -O Sources/RemoteFinderCore/*.swift Tests/Listing/main.swift -o .build/listing-tests
 .build/listing-tests
 
+swiftc Sources/RemoteFinder/BrowserTabBar.swift Tests/Tabs/main.swift -o .build/tab-tests
+.build/tab-tests
+
 python3 Tests/Recovery/run.py
 
 python3 Tests/Passwords/run.py

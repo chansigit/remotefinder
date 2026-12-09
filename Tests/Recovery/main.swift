@@ -274,9 +274,19 @@ waitFor("late completion is discarded without opening") {
     return (try? FileManager.default.contentsOfDirectory(atPath: editing.path).isEmpty) == true
 }
 precondition(testOpened.isEmpty)
-controller.download(dropFile.path, name: "dragged.txt")
+controller.download(controller.childPath("dragged.txt"), name: "dragged.txt")
 waitFor("normal download still opens and enables text sync") { testOpened.count == 1 && !controller.busy && controller.transferItems.contains { $0.editing && $0.local == testOpened[0] } }
 precondition(controller.cancelDownloadButton.isHidden)
+waitFor("ready to reopen existing editor") { !controller.busy && !controller.filtering }
+let openedCopy = testOpened[0]
+let remoteBefore = try Data(contentsOf: dropFile)
+let changedRemote = Data(repeating: 78, count: remoteBefore.count)
+try changedRemote.write(to: dropFile)
+controller.table.selectRowIndexes(IndexSet(integer: controller.visible.firstIndex(where: { $0.name == "dragged.txt" })!), byExtendingSelection: false)
+controller.openSelected()
+waitFor("reopening checks server before launching editor") { testOpened.count == 2 && !controller.busy }
+precondition(testOpened[1] == openedCopy && (try! Data(contentsOf: openedCopy)) == changedRemote, "existing working copy contains the fresh server content before launch")
+precondition(controller.transferItems.filter { $0.editing && $0.local == openedCopy }.count == 1, "refresh reuses the existing watcher")
 controller.stopTransfers()
 controller.disconnect()
 let tabState = URL(fileURLWithPath: ProcessInfo.processInfo.environment["RF_TRANSFER_TEST_ROOT"]!).appendingPathComponent("tabs")

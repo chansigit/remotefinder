@@ -33,3 +33,6 @@ swiftc -O Sources/RemoteFinderCore/*.swift Tests/Address/main.swift -o .build/ad
 
 swiftc Sources/RemoteFinderCore/*.swift Sources/RemoteFinder/TransferWindow.swift Tests/TransferUI/main.swift -o .build/transfer-ui-tests
 .build/transfer-ui-tests
+
+swiftc -O Sources/RemoteFinderCore/*.swift Tests/Reopen/main.swift -o .build/reopen-tests
+.build/reopen-tests

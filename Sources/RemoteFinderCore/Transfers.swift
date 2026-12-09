@@ -70,6 +70,8 @@ final class TransferManager {
     private var running = Set<UUID>()
     private var idleSessions: [(ConnectionProfile, SFTPClient)] = []
     private var reloads = Set<UUID>()
+    private var openings: [UUID: (Result<TransferItem, Error>) -> Void] = [:]
+    private var cancelledOpenings = Set<UUID>()
     private var downloads: [UUID: (Result<Void, Error>) -> Void] = [:]
     private let maximumConcurrent = 2
     private var stopped = false
@@ -209,6 +211,36 @@ final class TransferManager {
             self.items.append(item); self.publish()
         }
     }
+    func reopen(_ id: UUID, completion: @escaping (Result<TransferItem, Error>) -> Void) {
+        queue.async {
+            let finish: (Result<TransferItem, Error>) -> Void = { result in DispatchQueue.main.async { completion(result) } }
+            do { try self.checkStopped(id) } catch { finish(.failure(error)); return }
+            guard let i = self.items.firstIndex(where: { $0.id == id && $0.editing }),
+                  self.items[i].state == "watching", self.items[i].snapshot == nil, !self.running.contains(id) else {
+                finish(.failure(RemoteError("这个文件有待处理的同步任务。请在“传输与编辑”中完成或处理冲突后再打开；本地副本已保留。"))); return
+            }
+            self.openings[id] = finish; self.reloads.insert(id)
+            self.items[i].state = "queued"; self.items[i].detail = "正在检查服务器版本…"
+            self.items[i].attempts = 0; self.items[i].retryAt = .distantPast
+            self.publish(); self.schedule()
+        }
+    }
+    func cancelOpening(_ id: UUID) {
+        queue.async {
+            guard let completion = self.openings[id], let i = self.items.firstIndex(where: { $0.id == id }) else { return }
+            if self.running.contains(id) {
+                self.cancelledOpenings.insert(id)
+                self.lock.lock(); self.cancelledIDs.insert(id); let session = self.sessions[id]; self.lock.unlock()
+                session?.cancel()
+                self.items[i].state = "stopping"
+            } else {
+                self.openings.removeValue(forKey: id); self.reloads.remove(id)
+                self.items[i].state = "watching"; self.items[i].detail = "已取消检查 · 本地副本保留"
+                completion(.failure(RemoteError("已取消检查服务器版本。")))
+            }
+            self.publish()
+        }
+    }
     // File promise callbacks wait off the main thread; the scheduler owns both directions.
     func download(_ remote: String, connection: ConnectionProfile, to local: URL) throws {
         let done = DispatchSemaphore(value: 0)
@@ -243,6 +275,8 @@ final class TransferManager {
             if self.items[i].isFolder == true && ["overwrite", "reload"].contains(action) { return }
             if action == "pause" {
                 self.items[i].state = "stopped"; self.items[i].detail = "已停止 · 本地副本和续传数据保留"
+                self.reloads.remove(id)
+                self.openings.removeValue(forKey: id)?(.failure(RemoteError("已取消检查服务器版本。")))
             } else {
                 self.lock.lock(); self.cancelledIDs.remove(id); self.lock.unlock()
                 if action == "reload" {
@@ -299,7 +333,7 @@ final class TransferManager {
         lock.lock(); let stop = stopped; lock.unlock(); guard !stop else { return }
         for i in items.indices where running.count < maximumConcurrent && items[i].state == "queued" && !running.contains(items[i].id) && items[i].retryAt <= Date() {
             guard !items.contains(where: { running.contains($0.id) && overlaps(items[i], $0) }) else { continue }
-            let item = items[i], reload = reloads.remove(item.id) != nil
+            let item = items[i], reload = reloads.remove(item.id) != nil, opening = openings[item.id] != nil
             idleSessions.removeAll { if !$0.1.isUsable { $0.1.cancel(); return true }; return false }
             let reusable: SFTPClient?
             if let index = idleSessions.firstIndex(where: { $0.0.sameServer(as: item.connection) }) {
@@ -311,10 +345,10 @@ final class TransferManager {
             running.insert(item.id)
             items[i].phase = "开始传输"; items[i].detail = "开始传输…"
             publish()
-            DispatchQueue.global(qos: .utility).async { self.perform(item, reload: reload, reusing: reusable) }
+            DispatchQueue.global(qos: .utility).async { self.perform(item, reload: reload, opening: opening, reusing: reusable) }
         }
     }
-    private func perform(_ original: TransferItem, reload: Bool, reusing reusable: SFTPClient?) {
+    private func perform(_ original: TransferItem, reload: Bool, opening: Bool, reusing reusable: SFTPClient?) {
         var item = original
         let id = item.id
         func changed(_ value: TransferItem) {
@@ -357,15 +391,54 @@ final class TransferManager {
             } else if reload {
                 let downloaded = root.appendingPathComponent(UUID().uuidString)
                 defer { try? FileManager.default.removeItem(at: downloaded) }
-                try client.download(item.remote, to: downloaded) { report("重新加载", $0, $1) }
+                if opening, (try client.stat(item.remote).size ?? UInt64.max) > 5 * 1024 * 1024 {
+                    throw RemoteError("服务器文件已超过自动同步文本的 5 MiB 上限。请暂停此文件的自动同步后重新打开。")
+                }
+                try client.download(item.remote, to: downloaded) { report(opening ? "检查服务器版本" : "重新加载", $0, $1) }
                 let hash = try localFingerprint(downloaded)
-                let backup = item.local.appendingPathExtension("backup-" + UUID().uuidString)
-                try FileManager.default.copyItem(at: item.local, to: backup)
-                try checkStopped(id)
-                try Data(contentsOf: downloaded).write(to: item.local, options: .atomic)
-                if let snapshot = item.snapshot { try? FileManager.default.removeItem(at: snapshot) }
-                item.baseline = hash; item.snapshot = nil; item.state = "watching"
-                item.detail = "已重新加载 · 原本地内容保留为 backup 文件"
+                if opening {
+                    guard try isEditableText(downloaded) else { throw RemoteError("服务器文件已不再是 UTF-8 文本，请暂停自动同步后重新打开。") }
+                    var coordinationError: NSError?, replacementError: Error?
+                    NSFileCoordinator().coordinate(writingItemAt: item.local, options: .forReplacing, error: &coordinationError) { url in
+                        do {
+                            try checkStopped(id)
+                            let exists = FileManager.default.fileExists(atPath: url.path)
+                            let localHash = exists ? try localFingerprint(url) : nil
+                            if hash == item.baseline && exists {
+                                item.detail = localHash == hash ? "已核对服务器版本 · 内容未变化" : "已保留本地修改 · 保存后自动同步"
+                                return
+                            }
+                            guard localHash == nil || localHash == item.baseline || localHash == hash else {
+                                throw TransferConflict(remoteHash: hash)
+                            }
+                            if localHash != hash {
+                                try checkStopped(id)
+                                if exists {
+                                    // Keep the replaced version, including saves from editors that do not coordinate writes.
+                                    _ = try FileManager.default.replaceItemAt(url, withItemAt: downloaded,
+                                        backupItemName: url.lastPathComponent + ".backup-" + UUID().uuidString,
+                                        options: [.usingNewMetadataOnly, .withoutDeletingBackupItem])
+                                } else {
+                                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                                    try FileManager.default.moveItem(at: downloaded, to: url)
+                                }
+                            }
+                            item.baseline = hash; item.observed = nil; item.conflictHash = nil
+                            item.detail = "已更新为服务器最新版本 · 本地保存后自动同步"
+                        } catch { replacementError = error }
+                    }
+                    if let error = coordinationError { throw error }
+                    if let error = replacementError { throw error }
+                    item.state = "watching"
+                } else {
+                    let backup = item.local.appendingPathExtension("backup-" + UUID().uuidString)
+                    try FileManager.default.copyItem(at: item.local, to: backup)
+                    try checkStopped(id)
+                    try Data(contentsOf: downloaded).write(to: item.local, options: .atomic)
+                    if let snapshot = item.snapshot { try? FileManager.default.removeItem(at: snapshot) }
+                    item.baseline = hash; item.snapshot = nil; item.state = "watching"
+                    item.detail = "已重新加载 · 原本地内容保留为 backup 文件"
+                }
             } else {
                 guard let snapshot = item.snapshot else { throw RemoteError("上传副本丢失，请重新上传。") }
                 let hash: String
@@ -382,8 +455,8 @@ final class TransferManager {
             }
         } catch let conflict as TransferConflict {
             item.state = "conflict"; item.conflictHash = conflict.remoteHash
-            item.detail = item.isFolder == true ? "远程同名项目或续传内容发生冲突，请选择保留两份；不会合并或覆盖已有文件夹。" : conflict.localizedDescription
-            result = .failure(conflict)
+            item.detail = opening ? "服务器和本地都已修改，未覆盖本地副本。请在“传输与编辑”中选择要保留的版本。" : item.isFolder == true ? "远程同名项目或续传内容发生冲突，请选择保留两份；不会合并或覆盖已有文件夹。" : conflict.localizedDescription
+            result = .failure(opening ? RemoteError(item.detail) : conflict)
         } catch {
             result = .failure(error); item.attempts += 1
             lock.lock(); let cancelled = stopped || cancelledIDs.contains(id); lock.unlock()
@@ -392,6 +465,7 @@ final class TransferManager {
                 item.state = "queued"; item.retryAt = Date().addingTimeInterval(pow(2, Double(item.attempts)))
                 item.detail = "连接中断，稍后校验续传 · " + error.localizedDescription
             } else { item.state = "error"; item.detail = error.localizedDescription + " · 本地副本已保留" }
+            if opening && !cancelled { item.state = "watching" }
             if item.isDownload == true { item.detail = (cancelled ? "下载已取消" : error.localizedDescription) + " · 请重新拖出文件" }
         }
         lock.lock(); sessions.removeValue(forKey: id); lock.unlock()
@@ -400,6 +474,11 @@ final class TransferManager {
         queue.async {
             guard let i = self.items.firstIndex(where: { $0.id == id }) else { return }
             self.items[i] = final; self.running.remove(id)
+            if self.cancelledOpenings.remove(id) != nil {
+                self.items[i].state = "watching"; self.items[i].detail = "已取消检查 · 本地副本保留"
+                self.lock.lock(); self.cancelledIDs.remove(id); self.lock.unlock()
+            }
+            if opening { self.localSignatures.removeValue(forKey: id) }
             self.lock.lock(); let stop = self.stopped; self.lock.unlock()
             if let session = finishedSession {
                 if !stop && session.isUsable { self.idleSessions.append((final.connection, session)) }
@@ -412,6 +491,7 @@ final class TransferManager {
             }
             self.publish()
             self.downloads.removeValue(forKey: id)?(outcome)
+            self.openings.removeValue(forKey: id)?(outcome.map { self.items[i] })
             self.schedule()
         }
     }
@@ -423,6 +503,10 @@ final class TransferManager {
             for (_, session) in self.idleSessions { session.cancel() }; self.idleSessions.removeAll()
             for id in Array(self.downloads.keys) where !self.running.contains(id) {
                 self.downloads.removeValue(forKey: id)?(.failure(RemoteError("应用正在退出，请重新拖出文件。")))
+            }
+            for id in Array(self.openings.keys) where !self.running.contains(id) {
+                self.reloads.remove(id)
+                self.openings.removeValue(forKey: id)?(.failure(RemoteError("应用正在退出。")))
             }
         }
     }

@@ -73,6 +73,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
     private var transferButton: NSButton!
     private let transferProgress = TransferProgress()
     private var openingDownload: SFTPClient?
+    private var openingEditID: UUID?
     private static var activeOpeningDownloads = Set<UUID>()
     private static var sharedCacheBusy = false
     private var openingDownloadID: UUID? {
@@ -911,7 +912,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         updateControls()
     }
     private func updateControls() {
-        cancelDownloadButton.isHidden = openingDownload == nil
+        cancelDownloadButton.isHidden = openingDownloadID == nil
         cacheButton.isEnabled = !cacheBusy
         let ready = client?.isUsable == true && !busy && !path.isEmpty
         backButton.isEnabled = ready && !backHistory.isEmpty
@@ -1043,7 +1044,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         let entry = visible[row]; let remote = childPath(entry.name)
         if entry.attributes.isDirectory { navigate(remote); return }
         if let current = profile, let editing = transferItems.first(where: { $0.editing && $0.state != "stopped" && $0.connection.sameServer(as: current) && $0.remote == remote }) {
-            NSWorkspace.shared.open(editing.local); return
+            reopen(editing); return
         }
         if entry.attributes.isLink || entry.attributes.permissions == nil {
             run("正在读取链接…", retryRead: true) { session in try session.stat(remote) } completion: { [weak self] attributes in
@@ -1053,11 +1054,32 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
     }
 
     @objc func cancelDownload() {
-        guard let session = openingDownload else { return }
+        guard openingDownloadID != nil else { return }
+        openingDownload?.cancel()
+        if let id = openingEditID { transfers.cancelOpening(id) }
+        openingEditID = nil
         openingDownload = nil; openingDownloadID = nil
-        session.cancel(); busy = false
+        busy = false
         status.stringValue = "已取消下载 · 未完成副本会自动清理"
         updateControls()
+    }
+
+    private func reopen(_ item: TransferItem) {
+        let token = UUID()
+        openingDownloadID = token; openingEditID = item.id; busy = true
+        status.stringValue = "正在检查 \(item.local.lastPathComponent) 的服务器版本…"; updateControls()
+        transfers.reopen(item.id) { [weak self] result in
+            guard let self = self, self.openingDownloadID == token else { return }
+            self.openingDownloadID = nil; self.openingEditID = nil; self.busy = false; self.updateControls()
+            switch result {
+            case .success(let item):
+                if NSWorkspace.shared.open(item.local) { self.status.stringValue = item.detail }
+                else { self.showError("没有应用能够打开这个文件。本地位置：\(item.local.path)") }
+            case .failure(let error):
+                self.status.stringValue = "未能打开服务器最新版本 · 本地副本保留"
+                self.showError(error.localizedDescription)
+            }
+        }
     }
 
     @objc func manageCache() {

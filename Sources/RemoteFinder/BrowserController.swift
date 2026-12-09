@@ -43,7 +43,7 @@ private final class FileRow: NSTableRowView {
 
 final class BrowserController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSFilePromiseProviderDelegate, NSMenuItemValidation, NSWindowDelegate {
     private let promiseQueue: OperationQueue = {
-        let queue = OperationQueue(); queue.name = "RemoteFinder.filePromises"; queue.maxConcurrentOperationCount = 1
+        let queue = OperationQueue(); queue.name = "RemoteFinder.filePromises"; queue.maxConcurrentOperationCount = 2
         return queue
     }()
     private let table = FileTable()
@@ -67,6 +67,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
     private var renameButton: NSButton!
     private var client: SFTPClient?
     private var profile: ConnectionProfile?
+    var restorationProfile: ConnectionProfile? { profile }
     private var transferWindow: TransferWindow?
     private var transferItems: [TransferItem] = []
     private var transferButton: NSButton!
@@ -132,7 +133,8 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
             else { self.transferProgress.stopAnimation(nil) }
             let issues = items.filter { ["error", "conflict", "paused"].contains($0.state) }.count
             let queuedCount = items.filter { ["queued", "preparing"].contains($0.state) }.count
-            self.transferButton.title = active.map { $0.progressText + " · \(queuedCount) 项" } ?? (issues > 0 ? "传输 · \(issues) 项待处理" : "传输与编辑（\(pending)）")
+            let activeCount = items.filter { $0.phase != nil && ["queued", "preparing", "stopping"].contains($0.state) }.count
+            self.transferButton.title = active.map { activeCount > 1 ? "\(activeCount) 项传输中 · \(max(0, queuedCount - activeCount)) 项等待" : $0.progressText + " · \(queuedCount) 项" } ?? (issues > 0 ? "传输 · \(issues) 项待处理" : "传输与编辑（\(pending)）")
             self.transferButton.toolTip = active.map { ($0.remote as NSString).lastPathComponent + "\n" + $0.detail + "\n点击查看传输面板" } ?? "查看传输、续传和本地编辑同步"
             self.transferProgress.toolTip = self.transferButton.toolTip
         }
@@ -275,6 +277,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
 
         content.addSubview(pathBar); pathBar.translatesAutoresizingMaskIntoConstraints = false
         pathBar.onNavigate = { [weak self] destination in self?.navigate(destination) }
+        pathBar.onSubmit = { [weak self] destination in self?.navigate(destination, typed: true) }
 
         let fileGlass = glass(.contentBackground, radius: 8)
         content.addSubview(fileGlass); fileGlass.translatesAutoresizingMaskIntoConstraints = false
@@ -674,17 +677,23 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
 
     @objc private func connectRecent(_ sender: NSButton) { connect(profiles[sender.tag]) }
 
-    func connect(_ connection: ConnectionProfile) {
+    func connect(_ connection: ConnectionProfile, restoring: Bool = false) {
         let session: SFTPClient
         do {
             let executable = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
             let helper = executable.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources/askpass")
-            session = try SFTPClient(profile: connection, askpass: helper.path)
-        } catch { showError(error.localizedDescription); return }
+            session = try SFTPClient(profile: connection, askpass: helper.path, interactive: !restoring)
+        } catch {
+            if restoring { disconnect(); profile = connection; display([], at: connection.path); restoreFailed(error.localizedDescription) }
+            else { showError(error.localizedDescription) }
+            return
+        }
         disconnect()
         client = session; profile = connection
         rebuildSidebar()
-        run("正在连接 \(connection.label)…") { session -> (String, String, [RemoteEntry]) in
+        if restoring { display([], at: connection.path) } else { onTabInfoChange?() }
+        let failure: ((String) -> Void)? = restoring ? { [weak self] in self?.restoreFailed($0) } : nil
+        run("正在连接 \(connection.label)…", failure: failure) { session -> (String, String, [RemoteEntry]) in
             try session.start()
             let home = try session.realpath(".")
             let initial = connection.path == "~" ? home : connection.path.hasPrefix("~/") ? home + String(connection.path.dropFirst()) : connection.path
@@ -698,6 +707,14 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
             self.display(result.2, at: result.1)
             self.saveConnection()
         }
+    }
+
+    private func restoreFailed(_ message: String) {
+        client?.cancel(); client = nil
+        status.stringValue = "连接未恢复 · 点击刷新重新连接"
+        status.toolTip = message
+        emptyLabel.stringValue = "已保留上次的服务器和目录。\n网络恢复后点击刷新（⌘R）；需要时再完成认证。"
+        updateControls(); onTabInfoChange?()
     }
 
     private func startConnectionMonitor() {
@@ -714,7 +731,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
 
     // Only reads can be replayed. A lost mutation response leaves its outcome unknown.
     private func run<T>(_ message: String, retryRead: Bool = false, mutation: Bool = false, recoverOnFailure: Bool = true,
-                        operation: @escaping (SFTPClient) throws -> T, completion: @escaping (T) -> Void) {
+                        failure: ((String) -> Void)? = nil, operation: @escaping (SFTPClient) throws -> T, completion: @escaping (T) -> Void) {
         guard let session = client, !busy else { return }
         let token = generation
         busy = true; status.stringValue = message; updateControls()
@@ -731,6 +748,7 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self, self.generation == token else { return }
                     self.busy = false
+                    if let failure = failure { failure(detail); self.updateControls(); return }
                     if !session.isUsable && !self.path.isEmpty {
                         guard recoverOnFailure else {
                             self.connectionMonitor?.invalidate(); self.connectionMonitor = nil
@@ -826,26 +844,31 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         rebuildSidebar()
     }
 
-    private func navigate(_ destination: String, history: Int = 0, force: Bool = false) {
+    private func navigate(_ destination: String, history: Int = 0, force: Bool = false, typed: Bool = false) {
         guard client != nil, !busy else { return }
         let target = destination == "~" ? home : destination.hasPrefix("~/") ? home + String(destination.dropFirst()) : destination.hasPrefix("/") ? destination : childPath(destination)
-        func commit(_ resolved: String, _ contents: [RemoteEntry]) {
+        let current = path, userHome = home
+        func commit(_ resolved: String, _ contents: [RemoteEntry], selecting name: String? = nil) {
             if history == -1 { _ = backHistory.popLast(); forwardHistory.append(path) }
             else if history == 1 { _ = forwardHistory.popLast(); backHistory.append(path) }
             else if resolved != path && !path.isEmpty { backHistory.append(path); forwardHistory.removeAll() }
             if backHistory.count > 200 { backHistory.removeFirst(backHistory.count - 200) }
             if forwardHistory.count > 200 { forwardHistory.removeFirst(forwardHistory.count - 200) }
-            display(contents, at: resolved); saveConnection()
+            display(contents, at: resolved, selecting: name); saveConnection()
         }
-        if !force, let cached = cache.get(target) {
+        if !force, !typed, let cached = cache.get(target) {
             commit(target, cached); updateControls(); return
         }
-        run("正在读取文件夹…", retryRead: true) { session -> (String, [RemoteEntry]) in
-            let resolved = try session.realpath(target)
-            return (resolved, try session.list(resolved))
+        run("正在读取文件夹…", retryRead: true) { session -> (String, [RemoteEntry], String?) in
+            if !typed {
+                let resolved = try session.realpath(target)
+                return (resolved, try session.list(resolved), nil)
+            }
+            let destination = try session.browsingDestination(destination, current: current, home: userHome, typed: typed)
+            return (destination.directory, try session.list(destination.directory), destination.file)
         } completion: { result in
             self.cache.insert(result.1, at: result.0)
-            commit(result.0, result.1)
+            commit(result.0, result.1, selecting: result.2)
         }
     }
 
@@ -922,6 +945,28 @@ final class BrowserController: NSWindowController, NSTableViewDataSource, NSTabl
         if client?.isUsable != true, let connection = profile { connect(connection) }
         else { navigate(path, force: true) }
     }
+    @objc func configurePathVariables() {
+        guard let connection = profile, let window = window else { showError("请先连接服务器，再设置目录变量。"); return }
+        guard window.attachedSheet == nil else { return }
+        let alert = NSAlert(); alert.messageText = "目录变量 · " + connection.label
+        alert.informativeText = "SFTP 无法直接读取 shell 环境变量。把常用变量对应的远程目录保存一次，之后即可在地址栏使用 $变量名。\n每行填写：变量名=/远程目录（不加引号）"
+        alert.addButton(withTitle: "保存").toolTip = "保存当前服务器的目录映射；不会修改服务器环境"
+        alert.addButton(withTitle: "取消").toolTip = "关闭，不保存修改"
+        let editor = NSTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 150))
+        editor.isRichText = false; editor.isAutomaticQuoteSubstitutionEnabled = false
+        editor.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        editor.setAccessibilityLabel("目录变量映射")
+        editor.toolTip = "例如：GROUP_HOME=/home/groups/your-group；删掉一行即可移除该映射"
+        editor.string = RemotePathVariables.load(connection).sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "\n")
+        let scroll = NSScrollView(frame: editor.frame); scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder; scroll.documentView = editor
+        alert.accessoryView = scroll; alert.window.initialFirstResponder = editor
+        alert.beginSheetModal(for: window) { [weak self] result in
+            guard result == .alertFirstButtonReturn else { return }
+            do { RemotePathVariables.save(try RemotePathVariables.parse(editor.string), for: connection) }
+            catch { self?.showError(error.localizedDescription) }
+        }
+    }
+
     @objc func focusPath() { pathBar.beginEditing() }
     @objc private func goBack() { if let target = backHistory.last { navigate(target, history: -1) } }
     @objc private func goForward() { if let target = forwardHistory.last { navigate(target, history: 1) } }

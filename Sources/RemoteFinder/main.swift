@@ -75,12 +75,20 @@ if CommandLine.arguments.dropFirst().first == "--askpass" {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var browsers: [BrowserController] = []
     private weak var activeBrowser: BrowserController?
+    private var restoringSession = false
+    private var terminating = false
+    private func saveSession() {
+        guard !restoringSession, !terminating else { return }
+        BrowserSession(tabs: browsers.map { $0.restorationProfile },
+                       selectedIndex: browsers.firstIndex { $0 === activeBrowser } ?? 0).save()
+    }
     @objc func newTab() { if let browser = activeBrowser { browser.newTab() } else { addBrowser() } }
     private lazy var transfers = BrowserController.makeTransfers()
     private var fileMenu: NSMenu?
     private func refreshTabs() {
         let items = browsers.map { $0.tabInfo }
         for browser in browsers { browser.tabBar.update(items, selected: browser.tabID) }
+        saveSession()
     }
     private func selectBrowser(_ browser: BrowserController) {
         if let previous = activeBrowser, previous !== browser, let frame = previous.window?.frame {
@@ -89,7 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activeBrowser = browser
         browser.showWindow(nil); browser.window?.makeKeyAndOrderFront(nil); browser.onActivate?()
     }
-    private func addBrowser(connection: ConnectionProfile? = nil, beside previous: BrowserController? = nil) {
+    private func addBrowser(connection: ConnectionProfile? = nil, beside previous: BrowserController? = nil, restoring: Bool = false) {
         let browser = BrowserController(transfers: transfers)
         browsers.append(browser)
         browser.onActivate = { [weak self, weak browser] in
@@ -123,8 +131,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             for item in self.fileMenu?.items ?? [] { item.target = item.action == #selector(AppDelegate.newTab) ? self : self.activeBrowser }
             self.refreshTabs()
         }
-        selectBrowser(browser)
-        if let connection = connection { browser.connect(connection) }
+        if !restoring { selectBrowser(browser) }
+        if let connection = connection { browser.connect(connection, restoring: restoring) }
+        refreshTabs()
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.applicationIconImage = Bundle.main.image(forResource: "RemoteFinder")
@@ -157,6 +166,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         fileMenu.addItem(withTitle: "重命名选中项目…", action: #selector(BrowserController.renameSelected), keyEquivalent: "")
         fileMenu.addItem(withTitle: "刷新", action: #selector(BrowserController.refresh), keyEquivalent: "r")
         fileMenu.addItem(withTitle: "前往文件夹…", action: #selector(BrowserController.focusPath), keyEquivalent: "l")
+        fileMenu.addItem(withTitle: "目录变量…", action: #selector(BrowserController.configurePathVariables), keyEquivalent: "")
+        fileMenu.items.last?.toolTip = "为当前服务器保存 $GROUP_HOME 等变量对应的远程目录"
         fileMenu.addItem(withTitle: "显示 / 隐藏隐藏文件", action: #selector(BrowserController.toggleHidden), keyEquivalent: ".")
         fileMenu.items.last?.keyEquivalentModifierMask = [.command, .shift]
         fileMenu.addItem(.separator())
@@ -169,14 +180,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         editItem.submenu = editMenu; menu.addItem(editItem)
         NSApplication.shared.mainMenu = menu
-        addBrowser()
+        if let session = BrowserSession.load(), !session.tabs.isEmpty {
+            restoringSession = true
+            for connection in session.tabs { addBrowser(connection: connection, restoring: true) }
+            selectBrowser(browsers[session.selectedIndex])
+            restoringSession = false
+            saveSession()
+        } else { addBrowser() }
         NSApplication.shared.activate(ignoringOtherApps: true)
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag { if let browser = activeBrowser ?? browsers.last { selectBrowser(browser) } else { addBrowser() } }; return true
     }
-    func applicationWillTerminate(_ notification: Notification) { for browser in browsers { browser.disconnect() }; transfers.shutdown() }
+    func applicationWillTerminate(_ notification: Notification) {
+        saveSession(); terminating = true
+        for browser in browsers { browser.disconnect() }
+        transfers.shutdown()
+    }
 }
 
 let delegate = AppDelegate()

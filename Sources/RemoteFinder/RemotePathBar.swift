@@ -2,6 +2,7 @@ import AppKit
 
 final class RemotePathBar: NSView, NSTextFieldDelegate {
     var onNavigate: ((String) -> Void)?
+    var onSubmit: ((String) -> Void)?
     var isEnabled = false {
         didSet {
             guard oldValue != isEnabled else { return }
@@ -29,7 +30,7 @@ final class RemotePathBar: NSView, NSTextFieldDelegate {
         editor.isBordered = false; editor.drawsBackground = false; editor.focusRingType = .none
         editor.delegate = self; editor.isHidden = true
         editor.setAccessibilityLabel("编辑远程路径")
-        editor.toolTip = "输入完整路径或相对路径 · Return 前往 · Esc 取消"
+        editor.toolTip = "支持 $变量、~ 和相对路径；文件路径会打开所在目录 · Return 前往 · Esc 取消"
         addSubview(crumbs); addSubview(editor)
         updateBorder()
     }
@@ -146,10 +147,10 @@ final class RemotePathBar: NSView, NSTextFieldDelegate {
         }
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
             guard isEnabled else { return true }
-            let destination = editor.stringValue
+            let destination = editor.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !destination.isEmpty, !destination.contains("\0") else { NSSound.beep(); return true }
             endEditing(); submittedPath = destination
-            onNavigate?(destination)
+            (onSubmit ?? onNavigate)?(destination)
             return true
         }
         return false

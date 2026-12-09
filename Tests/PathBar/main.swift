@@ -33,6 +33,12 @@ bar.beginEditing()
 assert(field.stringValue == "../sibling with spaces", "failed input can be corrected")
 bar.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification, object: field))
 assert(field.isHidden, "losing focus exits editing")
+bar.beginEditing(); field.stringValue = "  \t$GROUP_HOME/space inside/index.html \n"
+_ = bar.control(field, textView: textView, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+assert(navigated == "$GROUP_HOME/space inside/index.html", "trim pasted boundaries but preserve interior spaces")
+bar.beginEditing(); field.stringValue = " \t\n "
+_ = bar.control(field, textView: textView, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+assert(!field.isHidden && navigated == "$GROUP_HOME/space inside/index.html", "blank input stays editable and never navigates")
 bar.setPath(path); bar.frame.size.width = 450; bar.layoutSubtreeIfNeeded()
 assert(buttons().contains { $0.title == "…" }, "long paths expose ancestor menu")
 assert(buttons().contains { $0.title == "experiments" }, "current directory stays visible")

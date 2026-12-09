@@ -53,6 +53,18 @@ func test() throws {
     let suite = "RemoteFinder-tests-\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
+    let session = BrowserSession(tabs: [ConnectionProfile(host: "cluster", path: "/a"), nil,
+                                        ConnectionProfile(host: "cluster", path: "/中文/b"), ConnectionProfile(host: "other", user: "user", port: "2222")], selectedIndex: 2)
+    session.save(to: defaults)
+    try check(BrowserSession.load(from: defaults) == session, "tabs retain order, blank tab, selected tab and independent paths")
+    BrowserSession(tabs: session.tabs, selectedIndex: 99).save(to: defaults)
+    try check(BrowserSession.load(from: defaults)?.selectedIndex == 3, "restored selection is bounded")
+    BrowserSession(tabs: [], selectedIndex: -2).save(to: defaults)
+    try check(BrowserSession.load(from: defaults)?.selectedIndex == 0, "empty session is valid")
+    defaults.set(Data("broken".utf8), forKey: "browserSession")
+    try check(BrowserSession.load(from: defaults) == nil, "corrupt session falls back safely")
+    BrowserSession(tabs: [ConnectionProfile(host: "-bad")], selectedIndex: 0).save(to: defaults)
+    try check(BrowserSession.load(from: defaults) == nil, "restored connections validate SSH arguments")
     var saved = SavedLocation(name: "实验结果", connection: ConnectionProfile(host: "cluster", path: "/data/results"))
     SavedLocation.save([saved], to: defaults)
     try check(SavedLocation.load(from: defaults) == [saved], "bookmarks survive reload")

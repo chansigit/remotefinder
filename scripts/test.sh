@@ -21,3 +21,15 @@ python3 Tests/Passwords/run.py
 
 swiftc -O Sources/RemoteFinderCore/*.swift Tests/Transfers/main.swift -o .build/transfer-tests
 .build/transfer-tests
+
+swiftc -O Sources/RemoteFinderCore/*.swift Tests/Snapshots/main.swift -o .build/snapshot-tests
+.build/snapshot-tests
+
+swiftc -O Sources/RemoteFinderCore/*.swift Tests/Concurrency/main.swift -o .build/concurrency-tests
+.build/concurrency-tests
+
+swiftc -O Sources/RemoteFinderCore/*.swift Tests/Address/main.swift -o .build/address-tests
+.build/address-tests
+
+swiftc Sources/RemoteFinderCore/*.swift Sources/RemoteFinder/TransferWindow.swift Tests/TransferUI/main.swift -o .build/transfer-ui-tests
+.build/transfer-ui-tests

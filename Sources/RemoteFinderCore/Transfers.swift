@@ -66,11 +66,14 @@ final class TransferManager {
     private let factory: (ConnectionProfile, Bool) throws -> SFTPClient
     private var timer: DispatchSourceTimer?
     private let lock = NSLock()
-    private var active: SFTPClient?
+    private var sessions: [UUID: SFTPClient] = [:]
+    private var running = Set<UUID>()
+    private var idleSessions: [(ConnectionProfile, SFTPClient)] = []
+    private var reloads = Set<UUID>()
+    private var downloads: [UUID: (Result<Void, Error>) -> Void] = [:]
+    private let maximumConcurrent = 2
     private var stopped = false
     private var cancelledIDs = Set<UUID>()
-    private var activeID: UUID?
-    private var sessionConnection: ConnectionProfile?
     var onChange: (([TransferItem]) -> Void)?
     // Observers belong to the main queue; all tabs share one persistent transfer queue.
     private var observers: [UUID: ([TransferItem]) -> Void] = [:]
@@ -99,7 +102,7 @@ final class TransferManager {
                 let manifest = root.appendingPathComponent("transfers.json")
                 if FileManager.default.fileExists(atPath: manifest.path) {
                     self.items = try JSONDecoder().decode([TransferItem].self, from: Data(contentsOf: manifest))
-                    for i in self.items.indices where ["queued", "preparing"].contains(self.items[i].state) {
+                    for i in self.items.indices where ["queued", "preparing", "stopping"].contains(self.items[i].state) {
                         self.items[i].phase = nil; self.items[i].state = "paused"; self.items[i].detail = "应用已重启，点击重试续传"
                         if self.items[i].isDownload == true { self.items[i].detail = "下载已中断，请重新拖出文件" }
                     }
@@ -133,22 +136,15 @@ final class TransferManager {
     static func temporary(for remote: String) -> String {
         (remote as NSString).deletingLastPathComponent + "/.remotefinder-" + UUID().uuidString + ".partial"
     }
-    private func snapshot(_ local: URL) throws -> URL {
-        let values = try URL(fileURLWithPath: local.path).resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard values.isRegularFile == true, values.isSymbolicLink != true else { throw RemoteError("请选择普通文件；不上传符号链接或特殊文件。") }
-        let before = try localFingerprint(local)
+    private func snapshot(_ local: URL, check: () throws -> Void = {}, progress: (UInt64, UInt64) -> Void = { _, _ in }) throws -> URL {
         let target = root.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.copyItem(at: local, to: target)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
-        guard try localFingerprint(target) == before, try localFingerprint(local) == before else {
-            try? FileManager.default.removeItem(at: target)
-            throw RemoteError("文件正在修改，请保存完成后重试。")
-        }
+        try copyUploadSnapshot(local, to: target, check: check, progress: progress)
         return target
     }
-    private func folderSnapshot(_ local: URL, id: UUID) throws -> URL {
+    private func folderSnapshot(_ local: URL, id: UUID, progress: (UInt64, UInt64) -> Void) throws -> URL {
         let fm = FileManager.default
         let tree = try UploadTree(local) { try self.checkStopped(id) }
+        var completed: UInt64 = 0; progress(0, tree.total)
         let destination = root.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: destination, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         do {
@@ -159,15 +155,10 @@ final class TransferManager {
                 if entry.directory {
                     try fm.createDirectory(at: target, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
                 } else {
-                    let values = try URL(fileURLWithPath: source.path).resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                    guard values.isRegularFile == true, values.isSymbolicLink != true else { throw RemoteError("本地目录内容发生变化，请重试。") }
-                    let before = try localFingerprint(source) { try self.checkStopped(id) }
-                    try fm.copyItem(at: source, to: target)
-                    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
-                    guard try localFingerprint(target, check: { try self.checkStopped(id) }) == before,
-                          try localFingerprint(source, check: { try self.checkStopped(id) }) == before else {
-                        throw RemoteError("文件正在修改，请保存完成后重新上传：\(entry.relative)")
+                    try copyUploadSnapshot(source, to: target, check: { try self.checkStopped(id) }) { count, _ in
+                        progress(completed + count, tree.total)
                     }
+                    completed += entry.size
                 }
             }
             guard try UploadTree(local, check: { try self.checkStopped(id) }).entries == tree.entries else {
@@ -176,26 +167,37 @@ final class TransferManager {
             return destination
         } catch { try? fm.removeItem(at: destination); throw error }
     }
-    private func prepare(_ i: Int) throws {
-        try checkStopped(items[i].id)
-        let values = try URL(fileURLWithPath: items[i].local.path).resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        guard items[i].local.isFileURL, values.isSymbolicLink != true, RemoteEntry.isSafeName(items[i].local.lastPathComponent) else {
+    private func prepare(_ item: inout TransferItem, changed: (TransferItem) -> Void) throws {
+        let id = item.id
+        try checkStopped(id)
+        let values = try URL(fileURLWithPath: item.local.path).resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard item.local.isFileURL, values.isSymbolicLink != true, RemoteEntry.isSafeName(item.local.lastPathComponent) else {
             throw RemoteError("请选择本地普通文件或文件夹，不支持符号链接。")
         }
-        items[i].isFolder = values.isDirectory == true
-        items[i].snapshot = try items[i].isFolder == true ? folderSnapshot(items[i].local, id: items[i].id) : snapshot(items[i].local)
+        item.isFolder = values.isDirectory == true
+        item.state = "preparing"; item.phase = item.isFolder == true ? "扫描本地文件夹" : "准备上传"
+        item.completedBytes = nil; item.totalBytes = nil; item.detail = item.phase!; changed(item)
+        var progressItem = item
+        var last = Date.distantPast
+        var reported: UInt64?
+        func report(_ completed: UInt64, _ total: UInt64) {
+            guard reported != completed, Date().timeIntervalSince(last) >= 0.25 || completed == total else { return }
+            last = Date(); reported = completed; progressItem.phase = "准备上传"
+            progressItem.completedBytes = completed; progressItem.totalBytes = total
+            progressItem.detail = progressItem.progressText
+            changed(progressItem)
+        }
+        item.snapshot = try item.isFolder == true ? folderSnapshot(item.local, id: id, progress: report) : snapshot(item.local, check: { try self.checkStopped(id) }, progress: report)
+        item.state = "queued"; item.phase = nil; item.completedBytes = nil; item.totalBytes = nil
+        changed(item)
     }
     func add(_ urls: [URL], connection: ConnectionProfile, directory: String) {
         queue.async {
             for url in urls {
                 let remote = (directory == "/" ? "" : directory) + "/" + url.lastPathComponent
-                var item = TransferItem(connection: connection, remote: remote, local: url, editing: false, temporary: Self.temporary(for: remote))
-                item.state = "preparing"; item.detail = "正在准备上传副本…"
-                let index = self.items.count; self.items.append(item); self.publish()
-                do { try self.prepare(index); self.items[index].state = "queued"; self.items[index].detail = "等待上传" }
-                catch { self.items[index].state = "error"; self.items[index].detail = error.localizedDescription }
+                self.items.append(TransferItem(connection: connection, remote: remote, local: url, editing: false, temporary: Self.temporary(for: remote)))
             }
-            self.publish()
+            self.publish(); self.schedule()
         }
     }
     func watch(_ local: URL, connection: ConnectionProfile, remote: String, baseline: String) {
@@ -207,70 +209,46 @@ final class TransferManager {
             self.items.append(item); self.publish()
         }
     }
-    // File promise callbacks run on a background operation queue and wait for the final file.
+    // File promise callbacks wait off the main thread; the scheduler owns both directions.
     func download(_ remote: String, connection: ConnectionProfile, to local: URL) throws {
-        try queue.sync {
+        let done = DispatchSemaphore(value: 0)
+        var result: Result<Void, Error> = .success(())
+        queue.async {
+            do { try self.checkStopped(UUID()) } catch { result = .failure(error); done.signal(); return }
             var item = TransferItem(connection: connection, remote: remote, local: local, editing: false, temporary: "")
-            item.isDownload = true; item.phase = "正在连接"; item.detail = "正在连接以下载…"
-            let i = items.count; items.append(item); publish()
-            defer { items[i].phase = nil; publish() }
-            do {
-                guard local.isFileURL else { throw RemoteError("下载目标必须是本地文件夹。") }
-                lock.lock(); let stop = stopped; let previous = active; lock.unlock()
-                guard !stop else { throw RemoteError("应用正在退出，请重新拖出文件。") }
-                previous?.cancel(); sessionConnection = nil
-                let session = try factory(connection, true)
-                lock.lock(); active = session; activeID = item.id
-                if stopped || cancelledIDs.contains(item.id) { session.cancel() }; lock.unlock()
-                defer { session.cancel(); lock.lock(); active = nil; activeID = nil; lock.unlock() }
-                try session.start()
-                items[i].phase = "读取下载列表"; items[i].detail = "正在统计文件与子目录…"; publish()
-                var last = Date.distantPast
-                try session.downloadExport(remote, to: local) { completed, total in
-                    guard completed == total || Date().timeIntervalSince(last) > 0.25 else { return }
-                    last = Date(); self.items[i].phase = "下载"
-                    self.items[i].completedBytes = completed; self.items[i].totalBytes = total
-                    self.items[i].detail = self.items[i].progressText + " · " + ByteCountFormatter.string(fromByteCount: Int64(clamping: completed), countStyle: .file)
-                    self.publish()
-                }
-                items[i].state = "done"; items[i].detail = "已下载到本地 · " + local.deletingLastPathComponent().path
-            } catch {
-                lock.lock(); let cancelled = stopped || cancelledIDs.contains(item.id); lock.unlock()
-                items[i].state = cancelled ? "stopped" : "error"
-                items[i].detail = (cancelled ? "下载已取消" : error.localizedDescription) + " · 请重新拖出文件"
-                throw error
-            }
+            item.isDownload = true; item.detail = "等待下载"
+            self.downloads[item.id] = { result = $0; done.signal() }
+            self.items.append(item); self.publish(); self.schedule()
         }
+        done.wait(); try result.get()
     }
     func action(_ id: UUID, _ action: String) {
-        lock.lock()
-        if action == "pause" { cancelledIDs.insert(id); if activeID == id { active?.cancel() } }
-        else { cancelledIDs.remove(id) }
-        lock.unlock()
+        if action == "pause" {
+            lock.lock(); cancelledIDs.insert(id); let session = sessions[id]; lock.unlock()
+            session?.cancel()
+        }
         queue.async {
             guard let i = self.items.firstIndex(where: { $0.id == id }) else { return }
+            if self.running.contains(id) {
+                if action == "pause" { self.items[i].state = "stopping"; self.items[i].detail = "正在停止…"; self.publish() }
+                return // Never retarget a worker while it owns a snapshot or remote temporary file.
+            }
             if self.items[i].isDownload == true {
-                if action == "pause", self.items[i].state != "done" { self.items[i].state = "stopped"; self.items[i].detail = "下载已取消 · 请重新拖出文件"; self.publish() }
+                if action == "pause", self.items[i].state != "done" {
+                    self.items[i].state = "stopped"; self.items[i].detail = "下载已取消 · 请重新拖出文件"
+                    self.downloads.removeValue(forKey: id)?(.failure(RemoteError("下载已取消"))); self.publish()
+                }
                 return
             }
             if self.items[i].isFolder == true && ["overwrite", "reload"].contains(action) { return }
             if action == "pause" {
                 self.items[i].state = "stopped"; self.items[i].detail = "已停止 · 本地副本和续传数据保留"
-            } else if action == "reload" {
-                do {
-                    let session = try self.factory(self.items[i].connection, true); defer { session.cancel() }
-                    try session.start()
-                    let downloaded = self.root.appendingPathComponent(UUID().uuidString)
-                    try session.download(self.items[i].remote, to: downloaded) { _, _ in }
-                    let hash = try localFingerprint(downloaded)
-                    let backup = self.items[i].local.appendingPathExtension("backup-" + UUID().uuidString)
-                    try FileManager.default.copyItem(at: self.items[i].local, to: backup)
-                    try Data(contentsOf: downloaded).write(to: self.items[i].local, options: .atomic)
-                    try? FileManager.default.removeItem(at: downloaded)
-                    self.items[i].baseline = hash; self.items[i].snapshot = nil
-                    self.items[i].state = "watching"; self.items[i].detail = "已重新加载 · 原本地内容保留为 backup 文件"
-                } catch { self.items[i].state = "error"; self.items[i].detail = error.localizedDescription }
             } else {
+                self.lock.lock(); self.cancelledIDs.remove(id); self.lock.unlock()
+                if action == "reload" {
+                    guard self.items[i].editing else { return }
+                    self.reloads.insert(id)
+                }
                 if action == "overwrite" { self.items[i].baseline = self.items[i].conflictHash }
                 if action == "copy" {
                     let old = self.items[i].remote as NSString
@@ -280,19 +258,15 @@ final class TransferManager {
                 if action == "restart" || action == "copy" { self.items[i].temporary = Self.temporary(for: self.items[i].remote) }
                 self.items[i].phase = nil; self.items[i].completedBytes = nil; self.items[i].totalBytes = nil
                 self.items[i].attempts = 0; self.items[i].retryAt = .distantPast
-                self.items[i].state = self.items[i].snapshot == nil && self.items[i].editing ? "watching" : "queued"
+                self.items[i].state = self.items[i].snapshot == nil && self.items[i].editing && action != "reload" ? "watching" : "queued"
                 self.items[i].detail = "等待重试 / 检测本地修改"
-                if self.items[i].snapshot == nil && !self.items[i].editing {
-                    do { try self.prepare(i) }
-                    catch { self.items[i].state = "error"; self.items[i].detail = error.localizedDescription }
-                }
             }
-            self.publish()
+            self.publish(); self.schedule()
         }
     }
     private func tick() {
         lock.lock(); let stop = stopped; lock.unlock(); if stop { return }
-        for i in items.indices where items[i].editing && items[i].state == "watching" {
+        for i in items.indices where items[i].editing && items[i].state == "watching" && !running.contains(items[i].id) {
             do {
                 let values = try URL(fileURLWithPath: items[i].local.path).resourceValues(forKeys: [.fileSizeKey])
                 guard (values.fileSize ?? 0) <= 5 * 1024 * 1024 else { throw RemoteError("自动同步文本上限为 5 MiB；请使用拖放上传。") }
@@ -311,67 +285,145 @@ final class TransferManager {
                 publish()
             } catch { items[i].state = "error"; items[i].detail = error.localizedDescription; publish() }
         }
-        guard let i = items.firstIndex(where: { $0.state == "queued" && $0.retryAt <= Date() }), let snapshot = items[i].snapshot else { return }
-        lock.lock(); let cancelled = cancelledIDs.contains(items[i].id) || stopped; lock.unlock()
-        if cancelled { return }
-        items[i].phase = "正在连接"; items[i].completedBytes = nil; items[i].totalBytes = nil
-        items[i].detail = "正在连接 / 校验上传内容…"; publish()
-        let session: SFTPClient
-        defer { lock.lock(); activeID = nil; lock.unlock() }
-        do {
-            try persist()
-            lock.lock(); let previous = active; lock.unlock()
-            if let previous = previous, previous.isUsable, sessionConnection?.sameServer(as: items[i].connection) == true {
-                session = previous
-                lock.lock(); activeID = items[i].id; lock.unlock()
+        schedule()
+    }
+    private func overlaps(_ a: TransferItem, _ b: TransferItem) -> Bool {
+        func related(_ x: String, _ y: String) -> Bool {
+            let x = (x as NSString).standardizingPath, y = (y as NSString).standardizingPath
+            return x == y || x.hasPrefix(y == "/" ? "/" : y + "/") || y.hasPrefix(x == "/" ? "/" : x + "/")
+        }
+        if a.isDownload == true && b.isDownload == true { return related(a.local.path, b.local.path) }
+        return a.connection.sameServer(as: b.connection) && related(a.remote, b.remote)
+    }
+    private func schedule() {
+        lock.lock(); let stop = stopped; lock.unlock(); guard !stop else { return }
+        for i in items.indices where running.count < maximumConcurrent && items[i].state == "queued" && !running.contains(items[i].id) && items[i].retryAt <= Date() {
+            guard !items.contains(where: { running.contains($0.id) && overlaps(items[i], $0) }) else { continue }
+            let item = items[i], reload = reloads.remove(item.id) != nil
+            idleSessions.removeAll { if !$0.1.isUsable { $0.1.cancel(); return true }; return false }
+            let reusable: SFTPClient?
+            if let index = idleSessions.firstIndex(where: { $0.0.sameServer(as: item.connection) }) {
+                reusable = idleSessions.remove(at: index).1
             } else {
-                previous?.cancel()
-                session = try factory(items[i].connection, items[i].attempts == 0)
-                lock.lock(); active = session; activeID = items[i].id; if stopped || cancelledIDs.contains(items[i].id) { session.cancel() }; lock.unlock()
-                sessionConnection = items[i].connection
-                try session.start()
+                reusable = nil
+                if running.count + idleSessions.count >= maximumConcurrent { idleSessions.removeFirst().1.cancel() }
             }
+            running.insert(item.id)
+            items[i].phase = "开始传输"; items[i].detail = "开始传输…"
+            publish()
+            DispatchQueue.global(qos: .utility).async { self.perform(item, reload: reload, reusing: reusable) }
+        }
+    }
+    private func perform(_ original: TransferItem, reload: Bool, reusing reusable: SFTPClient?) {
+        var item = original
+        let id = item.id
+        func changed(_ value: TransferItem) {
+            queue.async {
+                guard let i = self.items.firstIndex(where: { $0.id == id }), self.items[i].state != "stopping" else { return }
+                self.items[i] = value; self.publish()
+            }
+        }
+        var session: SFTPClient? = reusable
+        var result: Result<Void, Error> = .success(())
+        do {
+            try checkStopped(id)
+            if item.isDownload != true && !reload && item.snapshot == nil { try prepare(&item, changed: changed) }
+            try checkStopped(id)
+            try queue.sync { try self.persist() } // Snapshot metadata must reach disk before remote writes.
+            item.state = "queued"; item.phase = "正在连接"; item.completedBytes = nil; item.totalBytes = nil
+            item.detail = "正在连接…"; changed(item)
+            let client: SFTPClient
+            let reused = reusable?.isUsable == true
+            if reused { client = reusable! }
+            else { reusable?.cancel(); client = try factory(item.connection, item.attempts == 0) }
+            session = client
+            lock.lock(); sessions[id] = client; let cancelled = stopped || cancelledIDs.contains(id); lock.unlock()
+            if cancelled { client.cancel(); try checkStopped(id) }
+            if !reused { try client.start() }
             var last = Date.distantPast
             func report(_ phase: String, _ completed: UInt64, _ total: UInt64) {
-                if self.items[i].phase != phase || completed == total || Date().timeIntervalSince(last) > 0.25 {
-                    last = Date(); self.items[i].phase = phase
-                    self.items[i].completedBytes = completed; self.items[i].totalBytes = total
-                    self.items[i].detail = self.items[i].progressText
-                    if total > 0 { self.items[i].detail += " · \(ByteCountFormatter.string(fromByteCount: Int64(clamping: completed), countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: Int64(clamping: total), countStyle: .file))" }
-                    self.publish()
+                if item.phase != phase || completed == total || Date().timeIntervalSince(last) > 0.25 {
+                    last = Date(); item.phase = phase; item.completedBytes = completed; item.totalBytes = total
+                    item.detail = item.progressText
+                    if total > 0 { item.detail += " · \(ByteCountFormatter.string(fromByteCount: Int64(clamping: completed), countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: Int64(clamping: total), countStyle: .file))" }
+                    changed(item)
                 }
             }
-            let hash: String
-            let size: UInt64
-            if items[i].isFolder == true {
-                hash = try session.uploadFolder(snapshot, to: items[i].remote, temporary: items[i].temporary, report: report)
-                size = items[i].totalBytes ?? 0
+            if item.isDownload == true {
+                guard item.local.isFileURL else { throw RemoteError("下载目标必须是本地文件夹。") }
+                report("读取下载列表", 0, 0)
+                try client.downloadExport(item.remote, to: item.local) { report("下载", $0, $1) }
+                item.state = "done"; item.detail = "已下载到本地 · " + item.local.deletingLastPathComponent().path
+            } else if reload {
+                let downloaded = root.appendingPathComponent(UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: downloaded) }
+                try client.download(item.remote, to: downloaded) { report("重新加载", $0, $1) }
+                let hash = try localFingerprint(downloaded)
+                let backup = item.local.appendingPathExtension("backup-" + UUID().uuidString)
+                try FileManager.default.copyItem(at: item.local, to: backup)
+                try checkStopped(id)
+                try Data(contentsOf: downloaded).write(to: item.local, options: .atomic)
+                if let snapshot = item.snapshot { try? FileManager.default.removeItem(at: snapshot) }
+                item.baseline = hash; item.snapshot = nil; item.state = "watching"
+                item.detail = "已重新加载 · 原本地内容保留为 backup 文件"
             } else {
-                hash = try session.upload(snapshot, to: items[i].remote, temporary: items[i].temporary, expected: items[i].baseline,
-                                          verification: report) { report("上传", $0, $1) }
-                size = (try FileManager.default.attributesOfItem(atPath: snapshot.path)[.size] as? NSNumber)?.uint64Value ?? 0
+                guard let snapshot = item.snapshot else { throw RemoteError("上传副本丢失，请重新上传。") }
+                let hash: String
+                if item.isFolder == true {
+                    hash = try client.uploadFolder(snapshot, to: item.remote, temporary: item.temporary, report: report)
+                } else {
+                    hash = try client.upload(snapshot, to: item.remote, temporary: item.temporary, expected: item.baseline,
+                                             verification: report) { report("上传", $0, $1) }
+                    item.totalBytes = (try FileManager.default.attributesOfItem(atPath: snapshot.path)[.size] as? NSNumber)?.uint64Value ?? 0
+                }
+                item.completedBytes = item.totalBytes; item.baseline = hash; item.observed = nil
+                item.state = item.editing ? "watching" : "done"
+                item.detail = item.isFolder == true ? "文件夹已完整上传" : "已同步到远程"; item.attempts = 0
             }
-            items[i].completedBytes = size; items[i].totalBytes = size; items[i].phase = nil
-            items[i].baseline = hash; items[i].observed = nil; items[i].snapshot = nil
-            items[i].state = items[i].editing ? "watching" : "done"
-            items[i].detail = items[i].isFolder == true ? "文件夹已完整上传" : "已同步到远程"; items[i].attempts = 0
-            try persist()
-            try? FileManager.default.removeItem(at: snapshot)
         } catch let conflict as TransferConflict {
-            items[i].state = "conflict"; items[i].conflictHash = conflict.remoteHash; items[i].detail = items[i].isFolder == true ? "远程同名项目或续传内容发生冲突，请选择保留两份；不会合并或覆盖已有文件夹。" : conflict.localizedDescription
+            item.state = "conflict"; item.conflictHash = conflict.remoteHash
+            item.detail = item.isFolder == true ? "远程同名项目或续传内容发生冲突，请选择保留两份；不会合并或覆盖已有文件夹。" : conflict.localizedDescription
+            result = .failure(conflict)
         } catch {
-            items[i].attempts += 1
-            lock.lock(); let failed = active; lock.unlock()
-            if failed?.isUsable == false && failed?.usedSavedPassword != true && items[i].attempts < 5 {
-                items[i].retryAt = Date().addingTimeInterval(pow(2, Double(items[i].attempts)))
-                items[i].detail = "连接中断，稍后校验续传 · " + error.localizedDescription
-            } else { items[i].state = "error"; items[i].detail = error.localizedDescription + " · 本地副本已保留" }
+            result = .failure(error); item.attempts += 1
+            lock.lock(); let cancelled = stopped || cancelledIDs.contains(id); lock.unlock()
+            if cancelled { item.state = "stopped"; item.detail = "已停止 · 本地副本和续传数据保留" }
+            else if item.isDownload != true && !reload, session?.isUsable == false && session?.usedSavedPassword != true && item.attempts < 5 {
+                item.state = "queued"; item.retryAt = Date().addingTimeInterval(pow(2, Double(item.attempts)))
+                item.detail = "连接中断，稍后校验续传 · " + error.localizedDescription
+            } else { item.state = "error"; item.detail = error.localizedDescription + " · 本地副本已保留" }
+            if item.isDownload == true { item.detail = (cancelled ? "下载已取消" : error.localizedDescription) + " · 请重新拖出文件" }
         }
-        items[i].phase = nil
-        publish()
+        lock.lock(); sessions.removeValue(forKey: id); lock.unlock()
+        item.phase = nil
+        let final = item, outcome = result, finishedSession = session
+        queue.async {
+            guard let i = self.items.firstIndex(where: { $0.id == id }) else { return }
+            self.items[i] = final; self.running.remove(id)
+            self.lock.lock(); let stop = self.stopped; self.lock.unlock()
+            if let session = finishedSession {
+                if !stop && session.isUsable { self.idleSessions.append((final.connection, session)) }
+                else { session.cancel() }
+            }
+            if case .success = outcome, let snapshot = final.snapshot {
+                self.items[i].snapshot = nil
+                do { try self.persist(); try? FileManager.default.removeItem(at: snapshot) }
+                catch { self.items[i].snapshot = snapshot; self.publishError(error) }
+            }
+            self.publish()
+            self.downloads.removeValue(forKey: id)?(outcome)
+            self.schedule()
+        }
     }
     func shutdown() {
-        lock.lock(); stopped = true; active?.cancel(); lock.unlock()
-        queue.async { self.timer?.cancel(); self.timer = nil }
+        lock.lock(); stopped = true; let active = Array(sessions.values); lock.unlock()
+        for session in active { session.cancel() }
+        queue.async {
+            self.timer?.cancel(); self.timer = nil
+            for (_, session) in self.idleSessions { session.cancel() }; self.idleSessions.removeAll()
+            for id in Array(self.downloads.keys) where !self.running.contains(id) {
+                self.downloads.removeValue(forKey: id)?(.failure(RemoteError("应用正在退出，请重新拖出文件。")))
+            }
+        }
     }
 }

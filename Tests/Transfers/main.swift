@@ -195,6 +195,11 @@ func tests() throws {
     try check(try Data(contentsOf: uploadedTree.appendingPathComponent(".hidden")) == Data("hidden".utf8), "folder upload preserves hidden files")
     try check(!fm.fileExists(atPath: stagedTree.path), "successful folder upload commits staging directory")
     try check(try session.uploadFolder(tree, to: uploadedTree.path, temporary: stagedTree.path) { _, _, _ in } == folderHash, "lost folder commit reply reconciles exact remote tree")
+    try Data("mutate".utf8).write(to: uploadedTree.appendingPathComponent(".hidden"))
+    try rejected("same-size changed folder content is not a lost successful commit") {
+        _ = try session.uploadFolder(tree, to: uploadedTree.path, temporary: stagedTree.path) { _, _, _ in }
+    }
+    try Data("hidden".utf8).write(to: uploadedTree.appendingPathComponent(".hidden"))
     try Data("keep remote".utf8).write(to: uploadedTree.appendingPathComponent("extra"))
     try rejected("existing folder conflict") { _ = try session.uploadFolder(tree, to: uploadedTree.path, temporary: stagedTree.path) { _, _, _ in } }
     try check(try Data(contentsOf: uploadedTree.appendingPathComponent("extra")) == Data("keep remote".utf8), "folder conflict never merges or deletes")
@@ -210,17 +215,27 @@ func tests() throws {
     let folderState = root.appendingPathComponent("folder-queue")
     let folderDestination = root.appendingPathComponent("folder-destination")
     try fm.createDirectory(at: folderDestination, withIntermediateDirectories: true)
-    let folderManager = TransferManager(root: folderState) { _, _ in SFTPClient(serverExecutable: "/usr/libexec/sftp-server") }
+    let folderGate = DispatchSemaphore(value: 0)
+    let folderManager = TransferManager(root: folderState) { _, _ in
+        folderGate.wait()
+        return SFTPClient(serverExecutable: "/usr/libexec/sftp-server")
+    }
     var folderItems: [TransferItem] = []
-    folderManager.onChange = { folderItems = $0 }
+    var preparationProgressSeen = false
+    folderManager.onChange = { items in
+        folderItems = items
+        if items.contains(where: { $0.state == "preparing" && $0.phase == "准备上传" && $0.totalBytes != nil }) { preparationProgressSeen = true }
+    }
     var observerA = 0, observerB = 0
     let observerID = UUID()
     folderManager.observe(observerID) { _ in observerA += 1 }
     folderManager.observe(UUID()) { _ in observerB += 1 }
     folderManager.add([tree], connection: connection, directory: folderDestination.path)
     try waitFor("folder snapshot prepared") { folderItems.first?.snapshot != nil }
+    try check(preparationProgressSeen, "folder preparation publishes byte progress")
     let folderID = folderItems[0].id
     folderManager.action(folderID, "pause")
+    folderGate.signal()
     try waitFor("folder task stops") { folderItems.first?.state == "stopped" }
     try check(observerA > 0 && observerB > 0, "shared transfer observers both receive updates")
     folderManager.removeObserver(observerID)

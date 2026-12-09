@@ -108,11 +108,14 @@ public final class SFTPClient {
     private var responseTimeout: TimeInterval = 90
     private var supportsAtomicReplace = false
     private var started = false
+    private var connectionProfile: ConnectionProfile?
+    private var environmentValues: [String: String] = [:]
     private(set) var usedSavedPassword = false
 
     public init(profile: ConnectionProfile, askpass: String, interactive: Bool = true) throws {
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
         process.arguments = try profile.arguments(interactive: interactive)
+        connectionProfile = profile
         var env = ProcessInfo.processInfo.environment
         env["SSH_ASKPASS"] = askpass
         env["SSH_ASKPASS_REQUIRE"] = "force"
@@ -127,8 +130,9 @@ public final class SFTPClient {
     }
 
     // Used by integration tests with the real local OpenSSH SFTP server.
-    init(serverExecutable: String, arguments: [String] = [], timeout: TimeInterval = 30) {
+    init(serverExecutable: String, arguments: [String] = [], timeout: TimeInterval = 30, remoteEnvironment: [String: String] = [:]) {
         self.timeout = timeout; self.responseTimeout = timeout
+        self.environmentValues = remoteEnvironment
         process.executableURL = URL(fileURLWithPath: serverExecutable)
         process.arguments = arguments
     }
@@ -317,6 +321,23 @@ public final class SFTPClient {
             cancel(); throw RemoteError("服务器返回了无效的绝对路径。")
         }
         return resolved
+    }
+
+    func browsingDestination(_ input: String, current: String, home: String, typed: Bool = false) throws -> (directory: String, file: String?) {
+        var path = typed ? input.trimmingCharacters(in: .whitespacesAndNewlines) : input
+        guard !path.isEmpty, !path.contains("\0"), path.utf8.count <= 65536 else { throw RemoteError("请输入有效的远程路径。") }
+        if typed {
+            var values = environmentValues
+            if let profile = connectionProfile { values.merge(RemotePathVariables.load(profile)) { _, saved in saved } }
+            path = try RemoteAddress.expand(path, values: values)
+        }
+        let target = path == "~" ? home : path.hasPrefix("~/") ? home + String(path.dropFirst()) : path.hasPrefix("/") ? path : (current == "/" ? "/" : current + "/") + path
+        let resolved = try realpath(target)
+        let attributes = try stat(resolved)
+        if attributes.isDirectory { return (resolved, nil) }
+        guard attributes.isRegular else { throw RemoteError("此路径不是普通文件或文件夹。") }
+        // Keep a file symlink selected in its own directory, rather than jumping to its target's parent.
+        return (try realpath((target as NSString).deletingLastPathComponent), (target as NSString).lastPathComponent)
     }
 
     public func stat(_ path: String) throws -> FileAttributes {
@@ -541,15 +562,11 @@ public final class SFTPClient {
             let parent = (entry.relative as NSString).deletingLastPathComponent
             return parent == "." ? "" : parent
         }
-        var hashes: [String: String] = [:]
+        // A completion marker for the tree; file contents are verified by upload() / matches().
         var manifest = SHA256()
         for entry in tree.entries {
             try checkCancellation()
             manifest.update(data: Data("\(entry.relative.utf8.count):\(entry.relative):\(entry.directory):\(entry.size):".utf8))
-            if !entry.directory {
-                let hash = try localFingerprint(local.appendingPathComponent(entry.relative), check: checkCancellation)
-                hashes[entry.relative] = hash; manifest.update(data: Data(hash.utf8))
-            }
         }
         let digest = "folder:" + manifest.finalize().map { String(format: "%02x", $0) }.joined()
         func matches(_ base: String, contents: Bool) throws -> Bool {
@@ -565,7 +582,7 @@ public final class SFTPClient {
                     if entry.directory { if !attributes.isDirectory { return false } }
                     else {
                         guard attributes.isRegular, attributes.size == entry.size else { return false }
-                        if contents, try fingerprint(base + "/" + entry.relative) != hashes[entry.relative] { return false }
+                        if contents, try fingerprint(base + "/" + entry.relative) != localFingerprint(local.appendingPathComponent(entry.relative), check: checkCancellation) { return false }
                     }
                 }
             }

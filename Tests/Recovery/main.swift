@@ -4,6 +4,7 @@ import Darwin
 signal(SIGPIPE, SIG_IGN)
 let app = NSApplication.shared
 var testErrors: [String] = []
+var testRemoteEnvironment: [String: String] = [:]
 var testNamePrompt: ((String) -> Void)?
 var testNameDetail = ""
 var automaticAttempts = 0
@@ -19,7 +20,7 @@ func testSession(profile: ConnectionProfile, askpass: String, interactive: Bool 
             return SFTPClient(serverExecutable: "/usr/bin/python3", arguments: ["Tests/fault_server.py", "disconnect"], timeout: 0.5)
         }
     }
-    return SFTPClient(serverExecutable: "/usr/libexec/sftp-server")
+    return SFTPClient(serverExecutable: "/usr/libexec/sftp-server", remoteEnvironment: testRemoteEnvironment)
 }
 func pump(_ duration: TimeInterval) {
     let end = Date().addingTimeInterval(duration)
@@ -56,6 +57,29 @@ let profile = ConnectionProfile(host: "local-fixture", path: root.path)
 controller.connect(profile)
 waitFor("initial connection") { !controller.busy && !controller.path.isEmpty }
 let original = controller.path
+precondition(controller.restorationProfile?.path == original)
+let restored = BrowserController()
+failAutomatic = true
+let beforeRestoreErrors = testErrors.count
+restored.connect(profile, restoring: true)
+waitFor("offline restored tab stops without prompting") { !restored.busy }
+precondition(restored.restorationProfile == profile && restored.path == profile.path)
+precondition(restored.client == nil && restored.refreshButton.isEnabled && testErrors.count == beforeRestoreErrors)
+precondition(restored.status.stringValue.contains("连接未恢复"))
+failAutomatic = false
+restored.refresh()
+waitFor("offline restored tab can reconnect manually") { !restored.busy && restored.client?.isUsable == true }
+restored.navigate(root.appendingPathComponent("child").path)
+waitFor("restored tab records new directory") { !restored.busy && restored.path.hasSuffix("/child") }
+precondition(restored.restorationProfile?.path == restored.path)
+restored.disconnect()
+precondition(restored.restorationProfile == nil)
+restored.connect(profile, restoring: true)
+waitFor("background restore succeeds") { !restored.busy && restored.client?.isUsable == true }
+precondition(restored.path == original && testErrors.count == beforeRestoreErrors)
+restored.disconnect()
+automaticAttempts = 0
+
 
 let createItem = controller.table.menu!.items.first { $0.action == #selector(BrowserController.createFolder) }!
 precondition(controller.validateMenuItem(createItem), "create is available without a selection in an empty directory")
@@ -301,3 +325,49 @@ precondition(secondTab.transferWindow == nil, "folder transfer remains in backgr
 secondTab.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: secondTab.window))
 sharedTransfers.shutdown()
 print("PASS: independent tabs, folder drag upload, shared queue survives tab close; controller recovery; create-folder selection, collision, stale prompt and no replay; idle detection, navigation replay, bounded read retry, no mutation replay, retry budget, cancel and server switch")
+
+let sessionSuite = "RF-session-lifecycle-\(UUID().uuidString)"
+let testSessionDefaults = UserDefaults(suiteName: sessionSuite)!
+defer { testSessionDefaults.removePersistentDomain(forName: sessionSuite) }
+let lifecycle = AppDelegate()
+lifecycle.addBrowser(connection: ConnectionProfile(host: "tab-a", path: firstFolder.path))
+lifecycle.addBrowser()
+lifecycle.addBrowser(connection: ConnectionProfile(host: "tab-b", path: secondFolder.path))
+waitFor("session tabs connect") { lifecycle.browsers.allSatisfy { !$0.busy } }
+lifecycle.selectBrowser(lifecycle.browsers[0])
+let beforeQuit = BrowserSession.load(from: testSessionDefaults)!
+precondition(beforeQuit.tabs.count == 3 && beforeQuit.tabs[1] == nil && beforeQuit.selectedIndex == 0)
+lifecycle.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+precondition(BrowserSession.load(from: testSessionDefaults) == beforeQuit, "shutdown disconnect cannot erase saved tabs")
+for browser in lifecycle.browsers { browser.closeTab() }
+let relaunched = AppDelegate()
+relaunched.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+waitFor("app delegate restores all tabs") { relaunched.browsers.count == 3 && relaunched.browsers.allSatisfy { !$0.busy } }
+precondition(relaunched.activeBrowser === relaunched.browsers[0])
+precondition(BrowserSession.load(from: testSessionDefaults) == beforeQuit)
+relaunched.browsers[1].closeTab()
+precondition(BrowserSession.load(from: testSessionDefaults)?.tabs.count == 2, "closing tab updates saved session")
+relaunched.selectBrowser(relaunched.browsers[1])
+precondition(BrowserSession.load(from: testSessionDefaults)?.selectedIndex == 1)
+relaunched.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+for browser in relaunched.browsers { browser.closeTab() }
+print("PASS: real app delegate saves tab order/blank tabs/selection, preserves session on shutdown, restores after relaunch and persists close/switch")
+
+let address = BrowserController()
+let addressFolder = root.appendingPathComponent("address space/board")
+try FileManager.default.createDirectory(at: addressFolder, withIntermediateDirectories: true)
+try Data("index".utf8).write(to: addressFolder.appendingPathComponent("index.html"))
+testRemoteEnvironment = ["GROUP_HOME": root.appendingPathComponent("address space").path]
+address.connect(profile)
+waitFor("address fixture connected") { !address.busy && address.client?.isUsable == true }
+let openedBeforeAddress = testOpened.count
+address.navigate("  $GROUP_HOME/board/index.html \n", typed: true)
+waitFor("file address opens parent and selects item") { !address.busy && !address.filtering && address.visible.indices.contains(address.table.selectedRow) }
+precondition(address.path.hasSuffix("/address space/board") && address.visible[address.table.selectedRow].name == "index.html")
+precondition(testOpened.count == openedBeforeAddress && address.openingDownload == nil)
+let addressHistory = address.backHistory
+address.navigate("$UNDEFINED/path", typed: true)
+waitFor("undefined variable leaves current directory intact") { !address.busy && testErrors.last?.contains("UNDEFINED") == true }
+precondition(address.path.hasSuffix("/address space/board") && address.backHistory == addressHistory)
+address.disconnect(); address.closeTab()
+print("PASS: typed file path selects parent entry without download/editor; undefined variable preserves current directory and history")
